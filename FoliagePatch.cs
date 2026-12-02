@@ -2,6 +2,7 @@ using EFT;
 using HarmonyLib;
 using SAIN.SAINComponent.Classes.EnemyClasses;
 using UnityEngine;
+using System.Runtime.CompilerServices;
 
 namespace tijlovichy.FoliageVision
 {
@@ -13,9 +14,26 @@ namespace tijlovichy.FoliageVision
         // SAIN keeps the enemy's Player "protected" (hidden), so we grab it this way.
         private static readonly AccessTools.FieldRef<EnemyBase, Player> EnemyPlayerRef =
             AccessTools.FieldRefAccess<EnemyBase, Player>("<EnemyPlayer>k__BackingField");
+        // Each bot gets its own "memory": when it last rolled the dice, and what came out.
+        private class RollState
+        {
+            public float LastRollTime = -999f;
+            public bool LastResult;
+        }
 
-        // Remembers when we last wrote a log line (like a timer's accumulated value).
-        private static float lastLogTime;
+        // A table that links each bot's vision to its own RollState.
+        // (Entries are cleaned up automatically when a bot dies.)
+        private static readonly ConditionalWeakTable<EnemyVisionClass, RollState> States = new ConditionalWeakTable<EnemyVisionClass, RollState>();
+        
+        // SAIN's "CanBeSeen" can't normally be changed from outside, so we grab its setter.
+        private static readonly System.Action<EnemyPartsClass, bool> SetCanBeSeen = AccessTools.MethodDelegate<System.Action<EnemyPartsClass, bool>>(AccessTools.PropertySetter(typeof(EnemyPartsClass), nameof(EnemyPartsClass.CanBeSeen)));
+        
+        // Tell SAIN "this enemy CAN be seen" and let it redo its visibility decision.
+        private static void MakeVisible(EnemyVisionClass vision, float now)
+        {
+            SetCanBeSeen(vision.EnemyParts, true);
+            vision.UpdateVisibleState(now);
+        }
 
         [HarmonyPostfix]
         public static void Postfix(EnemyVisionClass __instance)
@@ -29,17 +47,34 @@ namespace tijlovichy.FoliageVision
             bool enemyIsHuman = !enemyPlayer.IsAI;                // is the enemy you?
             float now = Time.time;                                // seconds since game start
             float distance = Vector3.Distance(__instance.Player.Position, enemyPlayer.Position);
+            RollState state = States.GetOrCreateValue(__instance);
 
             bool foliageonly = lineOfSight && !vision && enemyIsHuman;
-            if (foliageonly && now - lastLogTime >= 1f)
+            if (foliageonly && now - state.LastRollTime >= 1f)
             {
-                lastLogTime = now;
-                Plugin.LogSource.LogInfo($"Foliage blocks vision at {distance:0.0} m"); 
+                state.LastRollTime = now;
+                float chance = CalculateChance(distance, 10f, 50f);
+                state.LastResult = UnityEngine.Random.value < chance;
+                Plugin.LogSource.LogInfo($"Roll at {distance:0.0} m: chance {chance:0.00}, visible: {state.LastResult}");
+            }
+            if (foliageonly && state.LastResult)
+            {
+                MakeVisible(__instance, now); 
             }
         }
-        public static void CalculateChance(float distance, float minDistance, float maxDistance)
+        public static float CalculateChance(float distance, float minDistance, float maxDistance)
         {
-            
+            if (distance < minDistance)
+            {
+                return 1f;
+            }
+            if (distance > maxDistance)
+            {
+                return 0f;
+
+            }
+            float fraction = (distance - minDistance) / (maxDistance - minDistance);
+            return 1f - fraction;           
         }
     }
 }
