@@ -2,9 +2,9 @@
 
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
-    <RootNamespace>tijlovichy .FoliageVision</RootNamespace>
+    <RootNamespace>tijlovichy.FoliageVision</RootNamespace>
     <Nullable>disable</Nullable>
-    <Authors>tijlovichy </Authors>
+    <Authors>tijlovichy</Authors>
     <AssemblyVersion>1.0.0</AssemblyVersion>
     <FileVersion>$(AssemblyVersion)</FileVersion>
     <Configurations>Debug;Release</Configurations>
@@ -76,6 +76,10 @@
     <Reference Include="UnityEngine.UI, Version=1.0.0.0, Culture=neutral, processorArchitecture=MSIL">
       <SpecificVersion>False</SpecificVersion>
       <HintPath>D:\Spt 4.1.6\EscapeFromTarkov_Data\Managed\UnityEngine.UI.dll</HintPath>
+    </Reference>
+    <Reference Include="SAIN">
+      <HintPath>D:\Spt 4.1.6\BepInEx\plugins\SAIN\SAIN.dll</HintPath>
+      <Private>False</Private>
     </Reference>
   </ItemGroup>
 
