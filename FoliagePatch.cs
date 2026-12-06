@@ -6,62 +6,123 @@ using System.Runtime.CompilerServices;
 
 namespace tijlovichy.FoliageVision
 {
+    // ─────────────────────────────────────────────────────────────────────────
+    // PLC analogy for this whole file:
+    //  - Postfix() is one rung (or one network) that runs every "scan".
+    //    Here a scan is SAIN updating one bot's view of one enemy, many times a second.
+    //  - RollState is an instance data block: one per bot/enemy pair.
+    //  - Spotted is a latch (SET/RESET coil).
+    //  - Comparing against LastRollTime / LastFoliageTime works like a timer.
+    // ─────────────────────────────────────────────────────────────────────────
+
     // Hook: run our code right AFTER SAIN's EnemyVisionClass.TickEnemy
     // (the method that updates whether a bot can see one enemy).
     [HarmonyPatch(typeof(EnemyVisionClass), nameof(EnemyVisionClass.TickEnemy))]
     public static class FoliagePatch
     {
+        // ── Tuning (hard-coded for now; later these become F12 config entries) ──
+        private const float MinDistance = 10f;    // closer than this: 100% chance
+        private const float MaxDistance = 50f;    // farther than this: 0% chance
+        private const float RollInterval = 1f;    // seconds between dice rolls while not yet spotted
+        private const float ForgetDelay = 2f;     // seconds out of the foliage-only state before the latch resets
+
         // SAIN keeps the enemy's Player "protected" (hidden), so we grab it this way.
         private static readonly AccessTools.FieldRef<EnemyBase, Player> EnemyPlayerRef =
             AccessTools.FieldRefAccess<EnemyBase, Player>("<EnemyPlayer>k__BackingField");
-        // Each bot gets its own "memory": when it last rolled the dice, and what came out.
+
+        // Memory per bot/enemy pair (the "instance data block").
         private class RollState
         {
-            public float LastRollTime = -999f;
-            public bool LastResult;
+            public float LastRollTime = -999f;    // when we last rolled the dice
+            public float LastFoliageTime = -999f; // last time we saw the "hidden only by foliage" condition
+            public bool Spotted;                  // the latch: the bot has spotted you in the foliage
         }
 
-        // A table that links each bot's vision to its own RollState.
-        // (Entries are cleaned up automatically when a bot dies.)
-        private static readonly ConditionalWeakTable<EnemyVisionClass, RollState> States = new ConditionalWeakTable<EnemyVisionClass, RollState>();
-        
-        // SAIN's "CanBeSeen" can't normally be changed from outside, so we grab its setter.
-        private static readonly System.Action<EnemyPartsClass, bool> SetCanBeSeen = AccessTools.MethodDelegate<System.Action<EnemyPartsClass, bool>>(AccessTools.PropertySetter(typeof(EnemyPartsClass), nameof(EnemyPartsClass.CanBeSeen)));
-        
-        // Tell SAIN "this enemy CAN be seen" and let it redo its visibility decision.
+        // Links each bot's vision object to its own RollState.
+        // Entries disappear by themselves once SAIN throws the vision object away.
+        private static readonly ConditionalWeakTable<EnemyVisionClass, RollState> States =
+            new ConditionalWeakTable<EnemyVisionClass, RollState>();
+
+        // SAIN only lets SAIN itself change "CanBeSeen" (private setter).
+        // These two lines grab those setters so we can write to them anyway:
+        // one for the overall value, one for each body part.
+        private static readonly System.Action<EnemyPartsClass, bool> SetCanBeSeen =
+            AccessTools.MethodDelegate<System.Action<EnemyPartsClass, bool>>(
+                AccessTools.PropertySetter(typeof(EnemyPartsClass), nameof(EnemyPartsClass.CanBeSeen)));
+
+        private static readonly System.Action<EnemyPartDataClass, bool> SetPartCanBeSeen =
+            AccessTools.MethodDelegate<System.Action<EnemyPartDataClass, bool>>(
+                AccessTools.PropertySetter(typeof(EnemyPartDataClass), nameof(EnemyPartDataClass.CanBeSeen)));
+
+        // Tell SAIN "this enemy CAN be seen".
+        // New for SAIN 4.5.1: also mark every body part that has a clear line of sight,
+        // because SAIN's spotting speed and aim accuracy count visible PARTS,
+        // not just the overall flag.
         private static void MakeVisible(EnemyVisionClass vision, float now)
         {
+            foreach (EnemyPartDataClass part in vision.EnemyParts.PartsArray)
+            {
+                if (part.LineOfSight)
+                {
+                    SetPartCanBeSeen(part, true);
+                }
+            }
             SetCanBeSeen(vision.EnemyParts, true);
             vision.UpdateVisibleState(now);
         }
 
+        // The rung. Runs every time SAIN finishes TickEnemy for one bot/enemy pair.
         [HarmonyPostfix]
         public static void Postfix(EnemyVisionClass __instance)
         {
             Player enemyPlayer = EnemyPlayerRef(__instance);
             if (enemyPlayer == null)
-                return;
+                return;                                           // no enemy: skip this rung
 
-            bool lineOfSight = __instance.EnemyParts.LineOfSight; // walls/terrain clear?
-            bool vision      = __instance.EnemyParts.CanBeSeen;   // SAIN says visible?
-            bool enemyIsHuman = !enemyPlayer.IsAI;                // is the enemy you?
-            float now = Time.time;                                // seconds since game start
+            // ── Read inputs (like reading your I/O at the start of the scan) ──
+            bool lineOfSight  = __instance.EnemyParts.LineOfSight; // walls/terrain clear?
+            bool vision       = __instance.EnemyParts.CanBeSeen;   // SAIN says visible?
+            bool enemyIsHuman = !enemyPlayer.IsAI;                 // is the enemy you?
+            float now = Time.time;                                 // seconds since game start
             float distance = Vector3.Distance(__instance.Player.Position, enemyPlayer.Position);
             RollState state = States.GetOrCreateValue(__instance);
 
-            bool foliageonly = lineOfSight && !vision && enemyIsHuman;
-            if (foliageonly && now - state.LastRollTime >= 1f)
+            // Condition: walls/terrain don't block, but SAIN still says "not visible" → foliage is hiding you.
+            bool foliageOnly = lineOfSight && !vision && enemyIsHuman;
+
+            // ── Latch reset ──
+            // While the condition is true, keep refreshing the timestamp.
+            // Once it has been false for ForgetDelay seconds, RESET the latch.
+            // (Like a TOF off-delay timer driving a reset coil.)
+            if (foliageOnly)
+            {
+                state.LastFoliageTime = now;
+            }
+            else if (state.Spotted && now - state.LastFoliageTime > ForgetDelay)
+            {
+                state.Spotted = false;
+                Plugin.LogSource.LogInfo("Lost you: spotted latch reset");
+            }
+
+            // ── Latch set ──
+            // Only roll while NOT spotted yet, at most once per RollInterval.
+            // A win SETs the latch, and it stays set (no more re-rolls) until the reset above.
+            if (foliageOnly && !state.Spotted && now - state.LastRollTime >= RollInterval)
             {
                 state.LastRollTime = now;
-                float chance = CalculateChance(distance, 10f, 50f);
-                state.LastResult = UnityEngine.Random.value < chance;
-                Plugin.LogSource.LogInfo($"Roll at {distance:0.0} m: chance {chance:0.00}, visible: {state.LastResult}");
+                float chance = CalculateChance(distance, MinDistance, MaxDistance);
+                state.Spotted = UnityEngine.Random.value < chance;
+                Plugin.LogSource.LogInfo($"Roll at {distance:0.0} m: chance {chance:0.00}, spotted: {state.Spotted}");
             }
-            if (foliageonly && state.LastResult)
+
+            // ── Output ──
+            if (foliageOnly && state.Spotted)
             {
-                MakeVisible(__instance, now); 
+                MakeVisible(__instance, now);
             }
         }
+
+        // Straight line: 100% at MinDistance or closer, 0% at MaxDistance or farther.
         public static float CalculateChance(float distance, float minDistance, float maxDistance)
         {
             if (distance < minDistance)
@@ -71,10 +132,9 @@ namespace tijlovichy.FoliageVision
             if (distance > maxDistance)
             {
                 return 0f;
-
             }
             float fraction = (distance - minDistance) / (maxDistance - minDistance);
-            return 1f - fraction;           
+            return 1f - fraction;
         }
     }
 }
