@@ -54,20 +54,38 @@ namespace tijlovichy.FoliageVision
             AccessTools.MethodDelegate<System.Action<EnemyPartDataClass, bool>>(
                 AccessTools.PropertySetter(typeof(EnemyPartDataClass), nameof(EnemyPartDataClass.CanBeSeen)));
 
-        // Tell SAIN "this enemy CAN be seen".
-        // New for SAIN 4.5.1: also mark every body part that has a clear line of sight,
-        // because SAIN's spotting speed and aim accuracy count visible PARTS,
-        // not just the overall flag.
+        // Same trick for "CanShoot". SAIN only fires when the enemy is visible AND CanShoot.
+        // CanShoot comes from a separate ray fired from the gun muzzle, and foliage blocks that ray too.
+        // (In Tarkov, bullets go straight through bushes, so letting the bot fire is realistic.)
+        private static readonly System.Action<EnemyPartsClass, bool> SetCanShoot =
+            AccessTools.MethodDelegate<System.Action<EnemyPartsClass, bool>>(
+                AccessTools.PropertySetter(typeof(EnemyPartsClass), nameof(EnemyPartsClass.CanShoot)));
+
+        private static readonly System.Action<EnemyPartDataClass, bool> SetPartCanShoot =
+            AccessTools.MethodDelegate<System.Action<EnemyPartDataClass, bool>>(
+                AccessTools.PropertySetter(typeof(EnemyPartDataClass), nameof(EnemyPartDataClass.CanShoot)));
+
+        // Tell SAIN "this enemy CAN be seen, and CAN be shot at".
+        // Every body part with a clear line of sight gets both flags,
+        // because SAIN's spotting speed, aim accuracy and target choice count PARTS,
+        // not just the overall flags.
         private static void MakeVisible(EnemyVisionClass vision, float now)
         {
+            bool anyPart = false;
             foreach (EnemyPartDataClass part in vision.EnemyParts.PartsArray)
             {
                 if (part.LineOfSight)
                 {
                     SetPartCanBeSeen(part, true);
+                    SetPartCanShoot(part, true);
+                    anyPart = true;
                 }
             }
             SetCanBeSeen(vision.EnemyParts, true);
+            if (anyPart)
+            {
+                SetCanShoot(vision.EnemyParts, true);
+            }
             vision.UpdateVisibleState(now);
         }
 
@@ -101,13 +119,16 @@ namespace tijlovichy.FoliageVision
             else if (state.Spotted && now - state.LastFoliageTime > ForgetDelay)
             {
                 state.Spotted = false;
-                Plugin.LogSource.LogInfo("Lost you: spotted latch reset");
+                // The reason tells us WHY: lineOfSight=False means something solid (or thick foliage
+                // that SAIN treats as solid) is in the way; visible=True means SAIN now sees you normally.
+                Plugin.LogSource.LogInfo($"Lost you at {distance:0.0} m: latch reset (lineOfSight={lineOfSight}, visible={vision})");
             }
 
             // ── Latch set ──
             // Only roll while NOT spotted yet, at most once per RollInterval.
             // A win SETs the latch, and it stays set (no more re-rolls) until the reset above.
-            if (foliageOnly && !state.Spotted && now - state.LastRollTime >= RollInterval)
+            // Beyond MaxDistance the chance is 0% anyway, so skip the roll (and its log line).
+            if (foliageOnly && !state.Spotted && distance <= MaxDistance && now - state.LastRollTime >= RollInterval)
             {
                 state.LastRollTime = now;
                 float chance = CalculateChance(distance, MinDistance, MaxDistance);
