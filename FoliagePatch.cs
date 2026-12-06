@@ -26,6 +26,10 @@ namespace tijlovichy.FoliageVision
         private const float RollInterval = 1f;    // seconds between dice rolls while not yet spotted
         private const float ForgetDelay = 2f;     // seconds out of the foliage-only state before the latch resets
 
+        // Diagnostic logging: once per second, for every bot within MaxDistance that is tracking you,
+        // write what that bot's checks say. Turn off (false) once the mod works.
+        private const bool DiagnosticLog = true;
+
         // SAIN keeps the enemy's Player "protected" (hidden), so we grab it this way.
         private static readonly AccessTools.FieldRef<EnemyBase, Player> EnemyPlayerRef =
             AccessTools.FieldRefAccess<EnemyBase, Player>("<EnemyPlayer>k__BackingField");
@@ -36,7 +40,12 @@ namespace tijlovichy.FoliageVision
             public float LastRollTime = -999f;    // when we last rolled the dice
             public float LastFoliageTime = -999f; // last time we saw the "hidden only by foliage" condition
             public bool Spotted;                  // the latch: the bot has spotted you in the foliage
+            public float LastDiagTime = -999f;    // when we last wrote a diagnostic line
+            public float LastFarLogTime = -999f;  // when we last logged "hidden, but too far to roll"
         }
+
+        // Set once the patch has run at least one time (used for the "hook active" log line).
+        private static bool _hookAnnounced;
 
         // Links each bot's vision object to its own RollState.
         // Entries disappear by themselves once SAIN throws the vision object away.
@@ -93,6 +102,13 @@ namespace tijlovichy.FoliageVision
         [HarmonyPostfix]
         public static void Postfix(EnemyVisionClass __instance)
         {
+            // Diagnostic: confirm once that SAIN is actually calling our hook.
+            if (!_hookAnnounced)
+            {
+                _hookAnnounced = true;
+                Plugin.LogSource.LogInfo("Hook active: SAIN TickEnemy is being patched");
+            }
+
             Player enemyPlayer = EnemyPlayerRef(__instance);
             if (enemyPlayer == null)
                 return;                                           // no enemy: skip this rung
@@ -128,6 +144,13 @@ namespace tijlovichy.FoliageVision
             // Only roll while NOT spotted yet, at most once per RollInterval.
             // A win SETs the latch, and it stays set (no more re-rolls) until the reset above.
             // Beyond MaxDistance the chance is 0% anyway, so skip the roll (and its log line).
+            // Diagnostic: hidden by foliage but too far to roll. At most one line per bot every 5 s.
+            if (foliageOnly && distance > MaxDistance && now - state.LastFarLogTime >= 5f)
+            {
+                state.LastFarLogTime = now;
+                Plugin.LogSource.LogInfo($"Hidden by foliage at {distance:0.0} m: beyond {MaxDistance} m, no roll");
+            }
+
             if (foliageOnly && !state.Spotted && distance <= MaxDistance && now - state.LastRollTime >= RollInterval)
             {
                 state.LastRollTime = now;
@@ -140,6 +163,20 @@ namespace tijlovichy.FoliageVision
             if (foliageOnly && state.Spotted)
             {
                 MakeVisible(__instance, now);
+            }
+
+            // ── Diagnostic (like watching the I/O table online) ──
+            // If NO "[Diag]" line ever shows up while a bot is near you, that bot is not
+            // tracking you as an enemy at all, so SAIN never runs this code for that pair.
+            if (DiagnosticLog && enemyIsHuman && distance <= MaxDistance && now - state.LastDiagTime >= 1f)
+            {
+                state.LastDiagTime = now;
+                string botName = __instance.Player?.Profile?.Nickname ?? "?";
+                Plugin.LogSource.LogInfo(
+                    $"[Diag] {botName} -> you at {distance:0.0} m: " +
+                    $"inViewCone={__instance.Angles.CanBeSeen}, lineOfSight={lineOfSight}, visionRay={vision}, " +
+                    $"foliageOnly={foliageOnly}, spotted={state.Spotted}, " +
+                    $"sainVisible={__instance.IsVisible}, canShoot={__instance.EnemyParts.CanShoot}");
             }
         }
 
