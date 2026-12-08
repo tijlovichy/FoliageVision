@@ -11,7 +11,14 @@
 
 ## What This Mod Does
 
-Describe what your mod does here.
+Makes SAIN bots able to spot you through bushes and other foliage, with a chance that drops with distance
+(100% at 10 m or closer, 0% at 50 m or farther, rolled once per second while the bot looks your way).
+Solid objects behind the foliage (walls, rocks, tree trunks) still block vision.
+
+How it hooks into SAIN:
+- `RaycastPatch` (prefix on `EnemyPartDataClass.SetLineOfSight`) checks whether a SAIN ray was blocked only by foliage.
+  If the bot has spotted you, it hands SAIN an empty hit, so SAIN treats the ray as clear.
+- `LatchPatch` (postfix on `EnemyVisionClass.TickEnemy`) runs the dice roll and the spotted/forget latch.
 
 ---
 
@@ -48,6 +55,7 @@ The project also packages the mod into a distributable `FoliageVision.zip` ready
 FoliageVision/
 ├── FoliageVision.csproj   ← project file with DLL references
 ├── Plugin.cs              ← BepInEx plugin entry point
+├── FoliagePatch.cs        ← the Harmony patches into SAIN
 ├── README.md
 └── .gitignore
 ```
