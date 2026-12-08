@@ -1,8 +1,11 @@
 using EFT;
 using HarmonyLib;
+using SAIN;
+using SAIN.Components;
 using SAIN.Models.Enums;
 using SAIN.SAINComponent.Classes.EnemyClasses;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using UnityEngine;
 
@@ -26,6 +29,8 @@ namespace tijlovichy.FoliageVision
     //    empty hit instead. SAIN then thinks the ray was clear, and everything downstream
     //    (flags, EFT visibility, shoot point, timing) works the normal SAIN way.
     //  - LatchPatch (postfix on TickEnemy): the dice roll / latch logic, once per bot-enemy pair.
+    //  - EftLineOfSightPatch (on EFT's EnemyPartVision.CheckLineOfSight): EFT has its own foliage
+    //    penalty behind SAIN's. Once spotted, we undo it too (see that class).
     //
     // PLC analogy:
     //  - RaycastPatch is the input card: it conditions the raw sensor signal.
@@ -42,6 +47,12 @@ namespace tijlovichy.FoliageVision
         public float LastDiagTime = -999f;
         public string LastFoliageName = "";      // what foliage blocked (diag)
         public string LastBlocker = "";          // what solid thing blocked (diag)
+
+        // What EFT's own vision said in its last CheckLineOfSight, BEFORE we override it (diag)
+        public bool EftLineOfSight;
+        public float EftSpeedRatio = 1f;         // speed after EFT's obstacle check / speed before (1 = no slowdown)
+        public float EftPenetration;             // how deep EFT thinks its ray went through obstacles
+        public bool EftIsGreen;                  // EFT's own "looking through foliage" flag
     }
 
     internal static class FoliageVisionCore
@@ -277,8 +288,94 @@ namespace tijlovichy.FoliageVision
                     $"inViewCone={inViewCone}, hiddenByFoliage={hiddenByFoliage} ({state.LastFoliageName}), " +
                     $"spotted={state.Spotted}, sainLoS={__instance.EnemyParts.LineOfSight}, " +
                     $"sainCanBeSeen={__instance.EnemyParts.CanBeSeen}, canShoot={__instance.EnemyParts.CanShoot}, " +
-                    $"isVisible={__instance.IsVisible}, lastSolidBlocker={state.LastBlocker}");
+                    $"isVisible={__instance.IsVisible}, lastSolidBlocker={state.LastBlocker} | " +
+                    $"EFT: los={state.EftLineOfSight}, speed x{state.EftSpeedRatio:0.00}, " +
+                    $"penetration={state.EftPenetration:0.00}, green={state.EftIsGreen}");
             }
+        }
+    }
+
+    // ── Second input card: EFT's own vision ──
+    //
+    // SAIN only decides WHETHER EFT may look (CanBeSeen). EFT itself then runs
+    // EnemyPartVision.CheckLineOfSight, which has its OWN foliage system ("green" obstacles):
+    // a bush lowers visibilityChangeSpeedK (how fast the bot "fills up" seeing you) and can
+    // clear HasLineOfSight. EnemyInfo.IsVisible only turns true when that fills up.
+    // That is why a bot that saw you before you entered the bush kept shooting
+    // (its visibility was already full), but a bot that never saw you could not get there.
+    //
+    // Fix: once our latch says "spotted" and SAIN agrees it can see you, undo EFT's foliage penalty.
+    //
+    // EFT's types are looked up by name (AccessTools) instead of written in the code,
+    // because their private fields are not reachable from a normal compile.
+    [HarmonyPatch]
+    public static class EftLineOfSightPatch
+    {
+        private static System.Type _partVisionType;
+        private static AccessTools.FieldRef<object, bool> HasLineOfSight;
+        private static AccessTools.FieldRef<object, float> PenetrationDepth;
+        private static AccessTools.FieldRef<object, bool> IsGreen;
+        private static AccessTools.FieldRef<object, IPlayer> PartEnemyPlayer;
+
+        // Harmony calls Prepare() first: returning false skips this patch instead of crashing the mod.
+        public static bool Prepare()
+        {
+            if (HasLineOfSight != null)
+                return true;
+            try
+            {
+                _partVisionType = AccessTools.TypeByName("EnemyPartVision");
+                System.Type partType = AccessTools.TypeByName("EnemyPart");
+                HasLineOfSight = AccessTools.FieldRefAccess<bool>(_partVisionType, "_hasLineOfSight");
+                PenetrationDepth = AccessTools.FieldRefAccess<float>(_partVisionType, "_obstaclePenetrationDepth");
+                IsGreen = AccessTools.FieldRefAccess<bool>(_partVisionType, "_isGreen");
+                PartEnemyPlayer = AccessTools.FieldRefAccess<IPlayer>(partType, "<EnemyPlayer>k__BackingField");
+                return true;
+            }
+            catch (System.Exception e)
+            {
+                Plugin.LogSource.LogError($"EFT vision patch disabled, could not find EFT members: {e.Message}");
+                return false;
+            }
+        }
+
+        public static MethodBase TargetMethod() => AccessTools.Method(_partVisionType, "CheckLineOfSight");
+
+        // Remember the speed before EFT's obstacle check touches it.
+        [HarmonyPrefix]
+        public static void Prefix(ref float visibilityChangeSpeedK, out float __state)
+        {
+            __state = visibilityChangeSpeedK;
+        }
+
+        // Postfixes also run when SAIN's prefix skipped the original method, so check SAIN's gate ourselves.
+        [HarmonyPostfix]
+        public static void Postfix(object __instance, BotOwner owner, object part, ref float visibilityChangeSpeedK, float __state)
+        {
+            IPlayer enemyPlayer = PartEnemyPlayer(part);
+            if (owner == null || enemyPlayer == null || enemyPlayer.IsAI)
+                return;
+            if (!SAINEnableClass.GetSAIN(owner.ProfileId, out BotComponent bot))
+                return;
+            Enemy enemy = bot.EnemyController?.GetEnemy(enemyPlayer.ProfileId, false);
+            if (enemy == null || !FoliageVisionCore.States.TryGetValue(enemy.Vision, out RollState state))
+                return;
+
+            // Diagnostic: what EFT decided on its own
+            state.EftLineOfSight = HasLineOfSight(__instance);
+            state.EftSpeedRatio = __state > 0f ? visibilityChangeSpeedK / __state : 1f;
+            state.EftPenetration = PenetrationDepth(__instance);
+            state.EftIsGreen = IsGreen(__instance);
+
+            if (!state.Spotted || !state.InRange)
+                return;                                   // not spotted: EFT's normal foliage rules apply
+            if (!enemy.Vision.Angles.CanBeSeen || !enemy.Vision.EnemyParts.CanBeSeen)
+                return;                                   // SAIN says no (looking away / solid cover)
+
+            HasLineOfSight(__instance) = true;
+            PenetrationDepth(__instance) = 0f;
+            if (visibilityChangeSpeedK < __state)
+                visibilityChangeSpeedK = __state;         // remove the foliage slowdown, keep SAIN's own modifiers
         }
     }
 }

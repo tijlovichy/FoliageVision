@@ -19,6 +19,8 @@ How it hooks into SAIN:
 - `RaycastPatch` (prefix on `EnemyPartDataClass.SetLineOfSight`) checks whether a SAIN ray was blocked only by foliage.
   If the bot has spotted you, it hands SAIN an empty hit, so SAIN treats the ray as clear.
 - `LatchPatch` (postfix on `EnemyVisionClass.TickEnemy`) runs the dice roll and the spotted/forget latch.
+- `EftLineOfSightPatch` (on EFT's `EnemyPartVision.CheckLineOfSight`) removes EFT's own foliage penalty once a bot has spotted you,
+  so the bot's visibility can actually build up while you're in the bush.
 
 ---
 
