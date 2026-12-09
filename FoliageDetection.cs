@@ -1,0 +1,218 @@
+using EFT.Ballistics;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace tijlovichy.FoliageVision
+{
+    // ─────────────────────────────────────────────────────────────────────────
+    // "Is this collider foliage?" and "how much foliage is between the bot and you?"
+    //
+    // Detection order (first one that gives an answer wins):
+    //  1. EFT's own label: a BallisticCollider on the same object. Its material tells what
+    //     bullets hit there: GrassHigh / GrassLow = foliage, anything else (wood, stone...) = solid.
+    //  2. The same label on its siblings (objects under the same parent), but only if they all agree.
+    //     Bushes often keep the vision collider and the ballistic collider on separate child objects.
+    //  3. The old fallback: the object's layer name or its (parent's) name contains "bush", "grass", ...
+    //
+    // Every answer is cached per collider, so the expensive part runs once per object per raid.
+    // ─────────────────────────────────────────────────────────────────────────
+    internal static class FoliageDetection
+    {
+        // Fallback names (lower case, "contains" match). Only used when EFT's material label is missing.
+        private static readonly string[] FoliageNames =
+        {
+            "bush", "filbert", "fibert", "plant", "grass", "fern", "shrub", "leaves", "foliage", "hedge"
+        };
+
+        private const int MaxSiblingsToCheck = 32;   // don't scan huge "group" parents
+        private const int MaxClassificationLogs = 200;
+
+        private static readonly Dictionary<int, bool> Cache = new Dictionary<int, bool>();
+        private static int _classificationLogs;
+
+        private static readonly RaycastHit[] ForwardHits = new RaycastHit[16];
+        private static readonly RaycastHit[] BackwardHits = new RaycastHit[16];
+        private static readonly Collider[] EntryColliders = new Collider[17];
+        private static readonly float[] EntryDistances = new float[17];
+
+        public static bool IsFoliage(Collider collider)
+        {
+            int id = collider.GetInstanceID();
+            if (Cache.TryGetValue(id, out bool cached))
+                return cached;
+
+            if (Cache.Count > 20000)
+                Cache.Clear();                       // safety valve, e.g. after many raids
+
+            bool? byMaterial = MaterialVerdict(collider, out string how);
+            bool result = byMaterial ?? NameVerdict(collider, out how);
+            Cache[id] = result;
+
+            // Log each new object once, so you can check in the log WHY something counted (or not).
+            if (FoliageVisionCore.DiagnosticLog && _classificationLogs < MaxClassificationLogs)
+            {
+                _classificationLogs++;
+                string parent = collider.transform.parent != null ? collider.transform.parent.name : "-";
+                Plugin.LogSource.LogInfo($"[Foliage] {Describe(collider)} parent={parent} -> foliage={result} ({how})");
+            }
+            return result;
+        }
+
+        private static bool IsGrass(MaterialType material) =>
+            material == MaterialType.GrassHigh || material == MaterialType.GrassLow;
+
+        // null = "EFT gives no label here, ask the fallback"
+        private static bool? MaterialVerdict(Collider collider, out string how)
+        {
+            BallisticCollider own = collider.GetComponent<BallisticCollider>();
+            if (own != null)
+            {
+                how = $"own material {own.TypeOfMaterial}";
+                return IsGrass(own.TypeOfMaterial);
+            }
+
+            Transform parent = collider.transform.parent;
+            if (parent != null && parent.childCount <= MaxSiblingsToCheck)
+            {
+                int grass = 0, solid = 0;
+                for (int i = 0; i < parent.childCount; i++)
+                {
+                    BallisticCollider sibling = parent.GetChild(i).GetComponent<BallisticCollider>();
+                    if (sibling == null)
+                        continue;
+                    if (IsGrass(sibling.TypeOfMaterial)) grass++;
+                    else solid++;
+                }
+                if (grass > 0 && solid == 0)
+                {
+                    how = $"siblings: {grass} grass";
+                    return true;
+                }
+                if (solid > 0 && grass == 0)
+                {
+                    how = $"siblings: {solid} solid";
+                    return false;
+                }
+                // mixed or none: no clear answer
+            }
+
+            how = "";
+            return null;
+        }
+
+        private static bool NameVerdict(Collider collider, out string how)
+        {
+            string layer = LayerMask.LayerToName(collider.gameObject.layer);
+            if (NameIsFoliage(layer))
+            {
+                how = $"layer name {layer}";
+                return true;
+            }
+            Transform t = collider.transform;
+            for (int level = 0; level < 3 && t != null; level++, t = t.parent)
+            {
+                if (NameIsFoliage(t.name))
+                {
+                    how = $"name '{t.name}'";
+                    return true;
+                }
+            }
+            how = "no foliage label or name";
+            return false;
+        }
+
+        private static bool NameIsFoliage(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return false;
+            name = name.ToLowerInvariant();
+            foreach (string f in FoliageNames)
+            {
+                if (name.Contains(f))
+                    return true;
+            }
+            return false;
+        }
+
+        public static string Describe(Collider collider) =>
+            collider == null ? "" : $"{collider.name} [layer {LayerMask.LayerToName(collider.gameObject.layer)}]";
+
+        // SAIN's ray only tells us the FIRST thing it hit. If that is foliage, look at the rest of the line:
+        //  - forward ray (first hit -> you): every hit must be foliage, and gives where each bush STARTS
+        //  - backward ray (you -> first hit): gives where each bush ENDS
+        // thickness = sum over all bushes of (end - start) = metres of foliage the bot looks through.
+        // If you sit INSIDE a bush, the backward ray starts inside it and doesn't hit it: then it "ends" at you.
+        public static bool OnlyFoliageInTheWay(RaycastHit firstHit, Vector3 target, int mask,
+            out string blocker, out float thickness)
+        {
+            blocker = "";
+            thickness = 0f;
+            if (!IsFoliage(firstHit.collider))
+            {
+                blocker = Describe(firstHit.collider);
+                return false;
+            }
+
+            Vector3 toTarget = target - firstHit.point;
+            float distance = toTarget.magnitude;
+            if (distance < 0.1f)
+            {
+                thickness = distance;
+                return true;
+            }
+            Vector3 dir = toTarget / distance;
+
+            int entries = 0;
+            EntryColliders[entries] = firstHit.collider;
+            EntryDistances[entries++] = 0f;
+
+            // Forward: from 1 cm past the first hit to (almost) you
+            int count = Physics.RaycastNonAlloc(firstHit.point + dir * 0.01f, dir, ForwardHits, distance - 0.06f, mask);
+            for (int i = 0; i < count; i++)
+            {
+                Collider c = ForwardHits[i].collider;
+                if (c == null)
+                    continue;
+                if (!IsFoliage(c))
+                {
+                    blocker = Describe(c);
+                    return false;                    // a wall / rock / trunk behind the bush
+                }
+                if (IndexOf(c, entries) < 0 && entries < EntryColliders.Length)
+                {
+                    EntryColliders[entries] = c;
+                    EntryDistances[entries++] = ForwardHits[i].distance + 0.01f;
+                }
+            }
+
+            // Backward: from you to the first hit
+            int back = Physics.RaycastNonAlloc(target, -dir, BackwardHits, distance - 0.01f, mask);
+            for (int e = 0; e < entries; e++)
+            {
+                float exit = distance;               // default: the bush only ends at you
+                for (int i = 0; i < back; i++)
+                {
+                    if (BackwardHits[i].collider == EntryColliders[e])
+                    {
+                        exit = distance - BackwardHits[i].distance;
+                        break;
+                    }
+                }
+                thickness += Mathf.Max(0f, exit - EntryDistances[e]);
+                EntryColliders[e] = null;            // don't keep objects alive through the static array
+            }
+            thickness = Mathf.Min(thickness, 10f);
+            return true;
+        }
+
+        private static int IndexOf(Collider c, int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (EntryColliders[i] == c)
+                    return i;
+            }
+            return -1;
+        }
+    }
+}
