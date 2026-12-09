@@ -13,7 +13,9 @@
 
 Lets SAIN bots notice you through bushes and other foliage, but gradually, through a **suspicion meter**
 per bot. While you're hidden by foliage and a bot looks your way, its meter fills; when it's full, the bot
-has spotted you and can see and shoot through the foliage until you've been out of it for a moment.
+has spotted you and can see and shoot through the foliage. A bot that already sees you in the open
+keeps tracking you when you step into a bush. Bots lose you once they have neither seen you nor had you
+in foliage in front of them for 2 seconds (for example, you went behind a wall).
 Solid objects behind the foliage (walls, rocks, tree trunks) still block vision.
 
 How fast the meter fills depends on:
