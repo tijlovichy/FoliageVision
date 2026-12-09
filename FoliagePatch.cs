@@ -150,7 +150,7 @@ namespace tijlovichy.FoliageVision
     [HarmonyPatch]
     public static class ShotPatch
     {
-        public static readonly ConditionalWeakTable<Player, ShotRecord> Shots = new ConditionalWeakTable<Player, ShotRecord>();
+        private static readonly ConditionalWeakTable<Player, ShotRecord> Shots = new ConditionalWeakTable<Player, ShotRecord>();
 
         public static MethodBase TargetMethod() => AccessTools.Method(typeof(Player), "OnMakingShot");
 
