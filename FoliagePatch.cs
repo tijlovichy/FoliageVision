@@ -4,7 +4,6 @@ using SAIN;
 using SAIN.Components;
 using SAIN.Models.Enums;
 using SAIN.SAINComponent.Classes.EnemyClasses;
-using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using UnityEngine;
@@ -18,151 +17,80 @@ namespace tijlovichy.FoliageVision
     //     Each result goes into EnemyPartDataClass.SetLineOfSight(...).
     //     A ray is a SUCCESS only when hit.collider == null (nothing in the way).
     //  2. EnemyVisionClass.TickEnemy (every frame) recomputes LineOfSight / CanBeSeen / CanShoot
-    //     from "was there a successful ray in the last 0.25 s?". Anything we write into
-    //     those flags ourselves is simply overwritten on the next frame.
+    //     from "was there a successful ray in the last 0.25 s?".
     //  3. EFT's own look code only runs when SAIN says CanBeSeen, and then ramps up
     //     EnemyInfo.IsVisible over time. Aiming uses the point of the last SUCCESSFUL Shoot ray.
     //
-    // So instead of overwriting SAIN's OUTPUTS (v4), v5 changes SAIN's INPUT:
-    //  - RaycastPatch (prefix on SetLineOfSight): if the ray was blocked ONLY by foliage,
-    //    remember that ("hidden by foliage"), and if this bot has spotted you, hand SAIN an
-    //    empty hit instead. SAIN then thinks the ray was clear, and everything downstream
-    //    (flags, EFT visibility, shoot point, timing) works the normal SAIN way.
-    //  - LatchPatch (postfix on TickEnemy): the dice roll / latch logic, once per bot-enemy pair.
+    // Our patches:
+    //  - RaycastPatch (prefix on SetLineOfSight): if the ray was blocked ONLY by foliage, remember
+    //    that and how thick the foliage is. If this bot has spotted you, hand SAIN an empty hit,
+    //    so SAIN thinks the ray was clear.
+    //  - LatchPatch (postfix on TickEnemy): the suspicion meter (see SuspicionMeter.cs) and the latch.
     //  - EftLineOfSightPatch (on EFT's EnemyPartVision.CheckLineOfSight): EFT has its own foliage
-    //    penalty behind SAIN's. Once spotted, we undo it too (see that class).
+    //    penalty behind SAIN's. Once spotted, we undo it too.
+    //  - ShotPatch (on Player.OnMakingShot): counts your shots, for the shooting bonus.
     //
     // PLC analogy:
     //  - RaycastPatch is the input card: it conditions the raw sensor signal.
-    //  - LatchPatch is your rung: SET/RESET latch with timers.
-    //  - RollState is the instance data block, one per bot/enemy pair.
+    //  - LatchPatch is your rung: an integrator (the meter) driving a SET/RESET latch with timers.
+    //  - BotEnemyState is the instance data block, one per bot/enemy pair.
     // ─────────────────────────────────────────────────────────────────────────
 
-    internal class RollState
+    internal class BotEnemyState
     {
         public bool InRange;                     // written by the latch, read by the raycast patch
         public bool Spotted;                     // the latch
-        public float LastRollTime = -999f;
-        public float LastFoliageTime = -999f;    // last time a ray was blocked ONLY by foliage
-        public float LastDiagTime = -999f;
-        public string LastFoliageName = "";      // what foliage blocked (diag)
-        public string LastBlocker = "";          // what solid thing blocked (diag)
+        public float Suspicion;                  // the meter, 0..1
+        public float LastTickTime = -1f;
+        public float LastFoliageTime = -999f;    // last time an eye ray was blocked ONLY by foliage
+        public float FoliageThickness;           // metres of foliage, smoothed over recent rays
+        public int ShotsSeen = -1;               // your shot counter at the last check (-1 = not synced yet)
 
-        // What EFT's own vision said in its last CheckLineOfSight, BEFORE we override it (diag)
+        public bool HasLastPosition;
+        public Vector3 LastEnemyPosition;
+        public float EnemySpeed;                 // m/s, smoothed
+
+        // Diagnostics
+        public float LastDiagTime = -999f;
+        public string LastFoliageName = "";
+        public string LastBlocker = "";
+        public float Rate, DistanceF, ThicknessF, StanceF, MovementF, LightF;
+
+        // What EFT's own vision said in its last CheckLineOfSight, BEFORE we override it
         public bool EftLineOfSight;
-        public float EftSpeedRatio = 1f;         // speed after EFT's obstacle check / speed before (1 = no slowdown)
-        public float EftPenetration;             // how deep EFT thinks its ray went through obstacles
-        public bool EftIsGreen;                  // EFT's own "looking through foliage" flag
+        public float EftSpeedRatio = 1f;
+        public float EftPenetration;
+        public bool EftIsGreen;
     }
 
     internal static class FoliageVisionCore
     {
         // ── Tuning (hard-coded for now; later these become F12 config entries) ──
-        public const float MinDistance = 10f;      // closer than this: 100% chance
-        public const float MaxDistance = 50f;      // farther than this: 0% chance (and no checks at all)
-        public const float RollInterval = 1f;      // seconds between dice rolls while not yet spotted
+        public const float MinDistance = 10f;      // closest distance band for the meter
+        public const float MaxDistance = 50f;      // farther than this: no foliage spotting at all
         public const float ForgetDelay = 2f;       // seconds out of "hidden by foliage" before the latch resets
         public const float FoliageMemory = 0.5f;   // a foliage-only hit counts as "hidden" for this long
 
         // Diagnostic logging: once per second per bot within MaxDistance. Set to false once it works.
         public const bool DiagnosticLog = true;
 
-        // Object / layer names that count as see-through foliage (lower case, "contains" match).
-        // Tree trunks, rocks, walls etc. are NOT in this list, so they still block.
-        // If the diag log shows a bush that blocks you ("blockedBy=..."), add a piece of its name here.
-        private static readonly string[] FoliageNames =
-        {
-            "bush", "filbert", "fibert", "plant", "grass", "fern", "shrub", "leaves", "foliage", "hedge"
-        };
-
         // bot/enemy pair -> state, and body part -> the same state (so the raycast patch can find it).
-        public static readonly ConditionalWeakTable<EnemyVisionClass, RollState> States =
-            new ConditionalWeakTable<EnemyVisionClass, RollState>();
-        public static readonly ConditionalWeakTable<EnemyPartDataClass, RollState> PartStates =
-            new ConditionalWeakTable<EnemyPartDataClass, RollState>();
+        public static readonly ConditionalWeakTable<EnemyVisionClass, BotEnemyState> States =
+            new ConditionalWeakTable<EnemyVisionClass, BotEnemyState>();
+        public static readonly ConditionalWeakTable<EnemyPartDataClass, BotEnemyState> PartStates =
+            new ConditionalWeakTable<EnemyPartDataClass, BotEnemyState>();
 
-        public static RollState GetState(EnemyVisionClass vision) => States.GetValue(vision, CreateState);
+        public static BotEnemyState GetState(EnemyVisionClass vision) => States.GetValue(vision, CreateState);
 
-        private static RollState CreateState(EnemyVisionClass vision)
+        private static BotEnemyState CreateState(EnemyVisionClass vision)
         {
-            var state = new RollState();
+            var state = new BotEnemyState();
             foreach (EnemyPartDataClass part in vision.EnemyParts.PartsArray)
             {
                 PartStates.Remove(part);
                 PartStates.Add(part, state);
             }
             return state;
-        }
-
-        // ── Foliage detection ──
-
-        // Name checks allocate strings, and this runs a lot, so remember the answer per collider.
-        private static readonly Dictionary<int, bool> FoliageCache = new Dictionary<int, bool>();
-        private static readonly RaycastHit[] HitBuffer = new RaycastHit[16];
-
-        public static bool IsFoliage(Collider collider)
-        {
-            int id = collider.GetInstanceID();
-            if (FoliageCache.TryGetValue(id, out bool cached))
-                return cached;
-
-            if (FoliageCache.Count > 20000)
-                FoliageCache.Clear();            // safety valve, e.g. after many raids
-
-            bool result = NameIsFoliage(LayerMask.LayerToName(collider.gameObject.layer));
-            Transform t = collider.transform;
-            for (int level = 0; level < 3 && t != null && !result; level++, t = t.parent)
-                result = NameIsFoliage(t.name);
-
-            FoliageCache[id] = result;
-            return result;
-        }
-
-        private static bool NameIsFoliage(string name)
-        {
-            if (string.IsNullOrEmpty(name))
-                return false;
-            name = name.ToLowerInvariant();
-            foreach (string f in FoliageNames)
-            {
-                if (name.Contains(f))
-                    return true;
-            }
-            return false;
-        }
-
-        public static string Describe(Collider collider) =>
-            collider == null ? "" : $"{collider.name} [layer {LayerMask.LayerToName(collider.gameObject.layer)}]";
-
-        // SAIN's ray only tells us the FIRST thing it hit. If that is foliage, cast a second ray
-        // from just behind it to the target, with the same layers, and check everything else too.
-        public static bool OnlyFoliageInTheWay(RaycastHit firstHit, Vector3 target, int mask, out string blocker)
-        {
-            blocker = "";
-            if (!IsFoliage(firstHit.collider))
-            {
-                blocker = Describe(firstHit.collider);
-                return false;
-            }
-
-            Vector3 toTarget = target - firstHit.point;
-            float distance = toTarget.magnitude;
-            if (distance < 0.1f)
-                return true;
-
-            Vector3 dir = toTarget / distance;
-            Vector3 start = firstHit.point + dir * 0.01f;    // step 1 cm past the first hit
-            int count = Physics.RaycastNonAlloc(start, dir, HitBuffer, distance - 0.06f, mask);
-            for (int i = 0; i < count; i++)
-            {
-                Collider c = HitBuffer[i].collider;
-                if (c != null && !IsFoliage(c))
-                {
-                    blocker = Describe(c);
-                    return false;                // a wall / rock / trunk behind the bush
-                }
-            }
-            return true;
         }
 
         // The same layers SAIN uses for each ray type (see SAIN VisionRaycastJob).
@@ -174,17 +102,6 @@ namespace tijlovichy.FoliageVision
                 case ERaycastCheck.Shoot: return LayersMaskController.HighPolyWithTerrainMaskAI;
                 default: return LayersMaskController.HighPolyWithTerrainNoGrassMask;
             }
-        }
-
-        // Straight line: 100% at MinDistance or closer, 0% at MaxDistance or farther.
-        public static float CalculateChance(float distance, float minDistance, float maxDistance)
-        {
-            if (distance < minDistance)
-                return 1f;
-            if (distance > maxDistance)
-                return 0f;
-            float fraction = (distance - minDistance) / (maxDistance - minDistance);
-            return 1f - fraction;
         }
     }
 
@@ -199,11 +116,11 @@ namespace tijlovichy.FoliageVision
             if (raycastHit.collider == null)
                 return;                                  // ray was clear: SAIN sees this part anyway
 
-            if (!FoliageVisionCore.PartStates.TryGetValue(__instance, out RollState state) || !state.InRange)
+            if (!FoliageVisionCore.PartStates.TryGetValue(__instance, out BotEnemyState state) || !state.InRange)
                 return;                                  // not the human player, or too far away
 
-            if (!FoliageVisionCore.OnlyFoliageInTheWay(raycastHit, castPoint, FoliageVisionCore.MaskFor(type),
-                    out string blocker))
+            if (!FoliageDetection.OnlyFoliageInTheWay(raycastHit, castPoint, FoliageVisionCore.MaskFor(type),
+                    out string blocker, out float thickness))
             {
                 if (type != ERaycastCheck.Shoot)
                     state.LastBlocker = blocker;
@@ -214,6 +131,8 @@ namespace tijlovichy.FoliageVision
             {
                 state.LastFoliageTime = time;
                 state.LastFoliageName = raycastHit.collider.name;
+                // Smooth: rays go to random points on random body parts, so single values jump around.
+                state.FoliageThickness = Mathf.Lerp(state.FoliageThickness, thickness, 0.3f);
             }
 
             if (state.Spotted)
@@ -221,12 +140,39 @@ namespace tijlovichy.FoliageVision
         }
     }
 
-    // ── The rung: dice roll + latch, once per bot/enemy pair per frame ──
+    // ── Shot counter: Player.OnMakingShot runs for every shot any player fires ──
+    internal class ShotRecord
+    {
+        public int Count;
+    }
+
+    [HarmonyPatch]
+    public static class ShotPatch
+    {
+        public static readonly ConditionalWeakTable<Player, ShotRecord> Shots = new ConditionalWeakTable<Player, ShotRecord>();
+
+        public static MethodBase TargetMethod() => AccessTools.Method(typeof(Player), "OnMakingShot");
+
+        public static bool Prepare() => TargetMethod() != null;   // skip (don't crash) if EFT renamed it
+
+        [HarmonyPostfix]
+        public static void Postfix(Player __instance)
+        {
+            if (__instance != null && !__instance.IsAI)
+                Shots.GetOrCreateValue(__instance).Count++;
+        }
+
+        public static int CountFor(Player player) => Shots.TryGetValue(player, out ShotRecord r) ? r.Count : 0;
+    }
+
+    // ── The rung: suspicion meter + latch, once per bot/enemy pair per frame ──
     [HarmonyPatch(typeof(EnemyVisionClass), nameof(EnemyVisionClass.TickEnemy))]
     public static class LatchPatch
     {
         private static readonly AccessTools.FieldRef<EnemyBase, Player> EnemyPlayerRef =
             AccessTools.FieldRefAccess<EnemyBase, Player>("<EnemyPlayer>k__BackingField");
+        private static readonly AccessTools.FieldRef<EnemyBase, Enemy> EnemyRef =
+            AccessTools.FieldRefAccess<EnemyBase, Enemy>("<Enemy>k__BackingField");
 
         private static bool _hookAnnounced;
 
@@ -241,15 +187,20 @@ namespace tijlovichy.FoliageVision
 
             Player enemyPlayer = EnemyPlayerRef(__instance);
             if (enemyPlayer == null || enemyPlayer.IsAI)
-                return;                                  // only the human player matters
+                return;                                  // only human players matter
 
-            RollState state = FoliageVisionCore.GetState(__instance);
+            BotEnemyState state = FoliageVisionCore.GetState(__instance);
             float now = Time.time;
-            float distance = Vector3.Distance(__instance.Player.Position, enemyPlayer.Position);
+            float dt = state.LastTickTime < 0f ? 0f : Mathf.Min(now - state.LastTickTime, 0.5f);
+            state.LastTickTime = now;
 
+            UpdateSpeed(state, enemyPlayer.Position, dt);
+
+            float distance = Vector3.Distance(__instance.Player.Position, enemyPlayer.Position);
             state.InRange = distance <= FoliageVisionCore.MaxDistance;
             if (!state.InRange)
             {
+                state.Suspicion = 0f;
                 if (state.Spotted)
                 {
                     state.Spotted = false;               // don't keep seeing through bushes from far away
@@ -259,39 +210,82 @@ namespace tijlovichy.FoliageVision
             }
 
             // ── Inputs ──
+            Enemy enemy = EnemyRef(__instance);
             bool inViewCone = __instance.Angles.CanBeSeen;
             bool hiddenByFoliage = now - state.LastFoliageTime <= FoliageVisionCore.FoliageMemory;
+            string botName = __instance.Player?.Profile?.Nickname ?? "?";
 
-            // ── Latch reset (off-delay timer) ──
+            // ── Latch reset (off-delay timer). The bot stays a bit suspicious afterwards. ──
             if (state.Spotted && now - state.LastFoliageTime > FoliageVisionCore.ForgetDelay)
             {
                 state.Spotted = false;
-                Plugin.LogSource.LogInfo($"Not in foliage for {FoliageVisionCore.ForgetDelay} s at {distance:0.0} m: latch reset");
+                state.Suspicion = SuspicionMeter.ResumeSuspicion;
+                Plugin.LogSource.LogInfo($"{botName}: you were out of foliage for {FoliageVisionCore.ForgetDelay} s at {distance:0.0} m, latch reset");
             }
 
-            // ── Latch set: roll only when the bot is actually looking your way ──
-            if (hiddenByFoliage && inViewCone && !state.Spotted && now - state.LastRollTime >= FoliageVisionCore.RollInterval)
+            // ── Meter: fill while you are hidden in foliage AND the bot looks your way, else drain ──
+            state.Rate = 0f;
+            if (hiddenByFoliage && inViewCone)
             {
-                state.LastRollTime = now;
-                float chance = FoliageVisionCore.CalculateChance(distance, FoliageVisionCore.MinDistance, FoliageVisionCore.MaxDistance);
-                state.Spotted = Random.value < chance;
-                Plugin.LogSource.LogInfo($"Roll at {distance:0.0} m: chance {chance:0.00}, spotted: {state.Spotted}");
+                state.DistanceF = SuspicionMeter.Distance(distance);
+                state.ThicknessF = SuspicionMeter.Thickness(state.FoliageThickness);
+                state.StanceF = SuspicionMeter.Stance(enemyPlayer);
+                state.MovementF = SuspicionMeter.Movement(state.EnemySpeed);
+                state.LightF = SuspicionMeter.Light(enemy, __instance.BotOwner);
+                state.Rate = state.DistanceF * state.ThicknessF * state.StanceF * state.MovementF * state.LightF
+                             / SuspicionMeter.BaseTimeToSpot;
+                state.Suspicion += state.Rate * dt;
+            }
+            else if (!state.Spotted)
+            {
+                state.Suspicion -= dt / SuspicionMeter.DrainTime;
+            }
+
+            // ── Shots: a one-time bump per shot the bot can see you fire from the foliage ──
+            int shots = ShotPatch.CountFor(enemyPlayer);
+            if (state.ShotsSeen >= 0 && shots > state.ShotsSeen && hiddenByFoliage && inViewCone && !state.Spotted)
+            {
+                float bonus = SuspicionMeter.ShotBonusFor(enemy) * (shots - state.ShotsSeen);
+                state.Suspicion += bonus;
+                Plugin.LogSource.LogInfo($"{botName} saw you shoot from foliage at {distance:0.0} m: suspicion +{bonus:0.00}");
+            }
+            state.ShotsSeen = shots;
+
+            state.Suspicion = Mathf.Clamp01(state.Suspicion);
+
+            // ── Latch set ──
+            if (!state.Spotted && state.Suspicion >= 1f)
+            {
+                state.Spotted = true;
+                Plugin.LogSource.LogInfo($"{botName} spotted you in foliage at {distance:0.0} m");
             }
 
             // ── Diagnostic ──
             if (FoliageVisionCore.DiagnosticLog && now - state.LastDiagTime >= 1f)
             {
                 state.LastDiagTime = now;
-                string botName = __instance.Player?.Profile?.Nickname ?? "?";
+                string factors = state.Rate > 0f
+                    ? $"+{state.Rate:0.00}/s [dist {state.DistanceF:0.00}, thick {state.ThicknessF:0.00} ({state.FoliageThickness:0.0} m), " +
+                      $"stance {state.StanceF:0.00}, move {state.MovementF:0.00} ({state.EnemySpeed:0.0} m/s), light {state.LightF:0.00}]"
+                    : "not filling";
                 Plugin.LogSource.LogInfo(
-                    $"[Diag] {botName} -> you at {distance:0.0} m: " +
-                    $"inViewCone={inViewCone}, hiddenByFoliage={hiddenByFoliage} ({state.LastFoliageName}), " +
-                    $"spotted={state.Spotted}, sainLoS={__instance.EnemyParts.LineOfSight}, " +
-                    $"sainCanBeSeen={__instance.EnemyParts.CanBeSeen}, canShoot={__instance.EnemyParts.CanShoot}, " +
-                    $"isVisible={__instance.IsVisible}, lastSolidBlocker={state.LastBlocker} | " +
-                    $"EFT: los={state.EftLineOfSight}, speed x{state.EftSpeedRatio:0.00}, " +
-                    $"penetration={state.EftPenetration:0.00}, green={state.EftIsGreen}");
+                    $"[Diag] {botName} -> you at {distance:0.0} m: suspicion={state.Suspicion:0.00} {factors}, " +
+                    $"inViewCone={inViewCone}, hiddenByFoliage={hiddenByFoliage} ({state.LastFoliageName}), spotted={state.Spotted}, " +
+                    $"sainCanBeSeen={__instance.EnemyParts.CanBeSeen}, isVisible={__instance.IsVisible}, lastSolidBlocker={state.LastBlocker} | " +
+                    $"EFT: los={state.EftLineOfSight}, speed x{state.EftSpeedRatio:0.00}, penetration={state.EftPenetration:0.00}, green={state.EftIsGreen}");
             }
+        }
+
+        // Our own speedometer: distance moved / time, smoothed so single-frame jitter doesn't matter.
+        private static void UpdateSpeed(BotEnemyState state, Vector3 position, float dt)
+        {
+            if (state.HasLastPosition && dt > 0f)
+            {
+                float instant = Mathf.Min((position - state.LastEnemyPosition).magnitude / dt, 10f);
+                state.EnemySpeed = Mathf.Lerp(state.EnemySpeed, instant, Mathf.Clamp01(dt * 5f));
+            }
+            state.LastEnemyPosition = position;
+            state.HasLastPosition = true;
         }
     }
 
@@ -301,8 +295,7 @@ namespace tijlovichy.FoliageVision
     // EnemyPartVision.CheckLineOfSight, which has its OWN foliage system ("green" obstacles):
     // a bush lowers visibilityChangeSpeedK (how fast the bot "fills up" seeing you) and can
     // clear HasLineOfSight. EnemyInfo.IsVisible only turns true when that fills up.
-    // That is why a bot that saw you before you entered the bush kept shooting
-    // (its visibility was already full), but a bot that never saw you could not get there.
+    // The log confirmed it: in a bush EFT reports green=True, speed x0.00, los=False.
     //
     // Fix: once our latch says "spotted" and SAIN agrees it can see you, undo EFT's foliage penalty.
     //
@@ -358,7 +351,7 @@ namespace tijlovichy.FoliageVision
             if (!SAINEnableClass.GetSAIN(owner.ProfileId, out BotComponent bot))
                 return;
             Enemy enemy = bot.EnemyController?.GetEnemy(enemyPlayer.ProfileId, false);
-            if (enemy == null || !FoliageVisionCore.States.TryGetValue(enemy.Vision, out RollState state))
+            if (enemy == null || !FoliageVisionCore.States.TryGetValue(enemy.Vision, out BotEnemyState state))
                 return;
 
             // Diagnostic: what EFT decided on its own

@@ -11,16 +11,26 @@
 
 ## What This Mod Does
 
-Makes SAIN bots able to spot you through bushes and other foliage, with a chance that drops with distance
-(100% at 10 m or closer, 0% at 50 m or farther, rolled once per second while the bot looks your way).
+Lets SAIN bots notice you through bushes and other foliage, but gradually, through a **suspicion meter**
+per bot. While you're hidden by foliage and a bot looks your way, its meter fills; when it's full, the bot
+has spotted you and can see and shoot through the foliage until you've been out of it for a moment.
 Solid objects behind the foliage (walls, rocks, tree trunks) still block vision.
 
-How it hooks into SAIN:
-- `RaycastPatch` (prefix on `EnemyPartDataClass.SetLineOfSight`) checks whether a SAIN ray was blocked only by foliage.
-  If the bot has spotted you, it hands SAIN an empty hit, so SAIN treats the ray as clear.
-- `LatchPatch` (postfix on `EnemyVisionClass.TickEnemy`) runs the dice roll and the spotted/forget latch.
-- `EftLineOfSightPatch` (on EFT's `EnemyPartVision.CheckLineOfSight`) removes EFT's own foliage penalty once a bot has spotted you,
-  so the bot's visibility can actually build up while you're in the bush.
+How fast the meter fills depends on:
+- **distance** (beyond 50 m: never)
+- **foliage thickness** (measured along the bot's line of sight)
+- **your stance** (prone / crouched / standing) and **movement** (still to sprinting)
+- **light** (time of day, the bot's night vision, your flashlight)
+- **shooting**: each shot a bot sees you fire from the foliage gives a big jump
+
+Foliage is recognised by EFT's own bullet-material label (`GrassHigh` / `GrassLow`), with object names as fallback.
+
+How it hooks into SAIN and EFT (see the comments in the code for details):
+- `RaycastPatch` (prefix on SAIN's `EnemyPartDataClass.SetLineOfSight`): detects foliage-only hits and their thickness;
+  once you're spotted, hands SAIN an empty hit, so SAIN treats the ray as clear.
+- `LatchPatch` (postfix on SAIN's `EnemyVisionClass.TickEnemy`): the suspicion meter and spotted/forget latch.
+- `EftLineOfSightPatch` (on EFT's `EnemyPartVision.CheckLineOfSight`): removes EFT's own foliage penalty once you're spotted.
+- `ShotPatch` (postfix on EFT's `Player.OnMakingShot`): counts your shots.
 
 ---
 
@@ -57,7 +67,9 @@ The project also packages the mod into a distributable `FoliageVision.zip` ready
 FoliageVision/
 ├── FoliageVision.csproj   ← project file with DLL references
 ├── Plugin.cs              ← BepInEx plugin entry point
-├── FoliagePatch.cs        ← the Harmony patches into SAIN
+├── FoliagePatch.cs        ← the Harmony patches into SAIN and EFT
+├── FoliageDetection.cs    ← is this foliage, and how thick is it
+├── SuspicionMeter.cs      ← the meter's factors and tuning
 ├── README.md
 └── .gitignore
 ```
