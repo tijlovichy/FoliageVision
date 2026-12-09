@@ -45,6 +45,7 @@ namespace tijlovichy.FoliageVision
         public float LastFoliageTime = -999f;    // last time an eye ray was blocked ONLY by foliage
         public float LastSeenTime = -999f;       // last time the bot actually saw you (EFT's IsVisible)
         public float SpottedTime = -999f;        // when the latch was last set
+        public float MemoryUntil = -999f;        // until then the bot remembers you: the meter can't drain below half
         public float FoliageThickness;           // metres of foliage, smoothed over recent rays
         public int ShotsSeen = -1;               // your shot counter at the last check (-1 = not synced yet)
 
@@ -76,6 +77,7 @@ namespace tijlovichy.FoliageVision
         public const float ForgetDelay = 2f;       // seconds without seeing you before the latch resets
         public const float AcquireGrace = 3f;      // after the meter fills, EFT gets this long to turn IsVisible on
         public const float FoliageMemory = 0.5f;   // a foliage-only hit counts as "hidden" for this long
+        public const float MaxSeeThrough = 6f;     // metres of foliage (about 3 bushes); thicker = no one sees through
 
         // Diagnostic logging: once per second per bot within MaxDistance. Set to false once it works.
         public const bool DiagnosticLog = true;
@@ -129,10 +131,10 @@ namespace tijlovichy.FoliageVision
             if (shootRay && !state.Spotted)
                 return;                                  // Shoot rays only matter once spotted (to aim through the bush)
 
-            // Thickness only feeds the meter, which is full once spotted: skip the extra ray then.
-            bool measure = !shootRay && !state.Spotted;
+            // Thickness is measured on the eye rays only (also once spotted, for the MaxSeeThrough cutoff);
+            // Shoot rays reuse that value.
             if (!FoliageDetection.OnlyFoliageInTheWay(raycastHit, castPoint, FoliageVisionCore.MaskFor(type),
-                    checkSolids: type == ERaycastCheck.Vision, measureThickness: measure,
+                    checkSolids: type == ERaycastCheck.Vision, measureThickness: !shootRay,
                     out string blocker, out float thickness))
             {
                 if (!shootRay)
@@ -145,12 +147,12 @@ namespace tijlovichy.FoliageVision
                 state.LastFoliageTime = time;
                 state.LastFoliageName = raycastHit.collider.name;
                 // Smooth: rays go to random points on random body parts, so single values jump around.
-                if (measure)
-                    state.FoliageThickness = Mathf.Lerp(state.FoliageThickness, thickness, 0.3f);
+                state.FoliageThickness = Mathf.Lerp(state.FoliageThickness, thickness, 0.3f);
             }
 
-            if (state.Spotted)
+            if (state.Spotted && state.FoliageThickness <= FoliageVisionCore.MaxSeeThrough)
                 raycastHit = default;                    // the bush becomes glass: SAIN counts a success
+            // Thicker than MaxSeeThrough: the hit stays, SAIN loses sight and the latch resets after ForgetDelay.
         }
     }
 
@@ -216,13 +218,14 @@ namespace tijlovichy.FoliageVision
             state.InRange = distance <= FoliageVisionCore.MaxDistance;
             if (!state.InRange)
             {
-                state.Suspicion = 0f;
                 state.ShotsSeen = shots;                 // shots fired out of range must not count later
                 if (state.Spotted)
                 {
                     state.Spotted = false;               // don't keep seeing through bushes from far away
-                    Plugin.LogSource.LogInfo($"{botName}: out of range at {distance:0.0} m, latch reset");
+                    state.MemoryUntil = now + SuspicionMeter.MemoryTime;
+                    Plugin.LogSource.LogInfo($"{botName}: out of range at {distance:0.0} m, latch reset, remembers you for {SuspicionMeter.MemoryTime:0} s");
                 }
+                state.Suspicion = SuspicionMeter.Floor(state, now);   // half while it remembers you, else empty
                 return;
             }
 
@@ -231,6 +234,9 @@ namespace tijlovichy.FoliageVision
             bool inViewCone = __instance.Angles.CanBeSeen;
             state.SainCanSee = inViewCone && __instance.EnemyParts.CanBeSeen;
             bool hiddenByFoliage = now - state.LastFoliageTime <= FoliageVisionCore.FoliageMemory;
+            bool tooThick = state.FoliageThickness > FoliageVisionCore.MaxSeeThrough;
+            // Can the bot notice you at all right now? Hidden in foliage it can see through, and looking your way.
+            bool canNotice = hiddenByFoliage && inViewCone && !tooThick;
 
             // ── Tracking: a bot that already sees you (e.g. in the open) keeps you when you step into a bush. ──
             // Setting the latch here means RaycastPatch clears the foliage hits from the very first ray in the bush.
@@ -249,7 +255,7 @@ namespace tijlovichy.FoliageVision
             // ── Latch reset (off-delay timer): the bot hasn't actually seen you for ForgetDelay s,
             // e.g. you went behind a wall or it looked away. While spotted, a bush is see-through,
             // so a bot that faces you through foliage keeps IsVisible true and keeps the latch.
-            // The bot stays a bit suspicious afterwards.
+            // The bot then remembers you for MemoryTime s: the meter holds at half instead of draining.
             // Not during the first AcquireGrace s after the meter filled: EFT only turns IsVisible on a
             // moment after the bush becomes see-through, so without this the latch reset at once. ──
             bool acquiring = now - state.SpottedTime < FoliageVisionCore.AcquireGrace;
@@ -257,12 +263,14 @@ namespace tijlovichy.FoliageVision
             {
                 state.Spotted = false;
                 state.Suspicion = SuspicionMeter.ResumeSuspicion;
-                Plugin.LogSource.LogInfo($"{botName}: lost sight of you for {FoliageVisionCore.ForgetDelay} s at {distance:0.0} m, latch reset");
+                state.MemoryUntil = now + SuspicionMeter.MemoryTime;
+                string why = tooThick ? $"foliage too thick ({state.FoliageThickness:0.0} m)" : $"lost sight of you for {FoliageVisionCore.ForgetDelay} s";
+                Plugin.LogSource.LogInfo($"{botName}: {why} at {distance:0.0} m, latch reset, remembers you for {SuspicionMeter.MemoryTime:0} s");
             }
 
-            // ── Meter: fill while you are hidden in foliage AND the bot looks your way, else drain ──
+            // ── Meter: fill while you are hidden in see-through foliage AND the bot looks your way, else drain ──
             state.Rate = 0f;
-            if (hiddenByFoliage && inViewCone)
+            if (canNotice)
             {
                 state.DistanceF = SuspicionMeter.Distance(distance);
                 state.ThicknessF = SuspicionMeter.Thickness(state.FoliageThickness);
@@ -275,11 +283,14 @@ namespace tijlovichy.FoliageVision
             }
             else if (!state.Spotted)
             {
-                state.Suspicion -= dt / SuspicionMeter.DrainTime;
+                // Drain, but not below half while the bot remembers you (after MemoryTime it drains to 0).
+                float floor = SuspicionMeter.Floor(state, now);
+                if (state.Suspicion > floor)
+                    state.Suspicion = Mathf.Max(floor, state.Suspicion - dt / SuspicionMeter.DrainTime);
             }
 
             // ── Shots: a one-time bump per shot the bot can see you fire from the foliage ──
-            if (state.ShotsSeen >= 0 && shots > state.ShotsSeen && hiddenByFoliage && inViewCone && !state.Spotted)
+            if (state.ShotsSeen >= 0 && shots > state.ShotsSeen && canNotice && !state.Spotted)
             {
                 float bonus = SuspicionMeter.ShotBonusFor(enemy) * (shots - state.ShotsSeen);
                 state.Suspicion += bonus;
@@ -304,7 +315,10 @@ namespace tijlovichy.FoliageVision
                 string factors = state.Rate > 0f
                     ? $"+{state.Rate:0.00}/s [dist {state.DistanceF:0.00}, thick {state.ThicknessF:0.00} ({state.FoliageThickness:0.0} m), " +
                       $"stance {state.StanceF:0.00}, move {state.MovementF:0.00} ({state.EnemySpeed:0.0} m/s), light {state.LightF:0.00}]"
-                    : "not filling";
+                    : tooThick ? $"not filling (foliage too thick: {state.FoliageThickness:0.0} m)" : "not filling";
+                float memoryLeft = state.MemoryUntil - now;
+                if (!state.Spotted && memoryLeft > 0f)
+                    factors += $", remembers you {memoryLeft:0} s";
                 Plugin.LogSource.LogInfo(
                     $"[Diag] {botName} -> you at {distance:0.0} m: suspicion={state.Suspicion:0.00} {factors}, " +
                     $"inViewCone={inViewCone}, hiddenByFoliage={hiddenByFoliage} ({state.LastFoliageName}), spotted={state.Spotted}, " +

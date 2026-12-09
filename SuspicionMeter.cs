@@ -23,6 +23,7 @@ namespace tijlovichy.FoliageVision
         public const float BaseTimeToSpot = 3f;        // seconds to fill at all-neutral factors
         public const float DrainTime = 10f;            // seconds to drain from full to empty
         public const float ResumeSuspicion = 0.5f;     // meter after the latch resets (bot stays suspicious)
+        public const float MemoryTime = 300f;          // seconds the bot remembers you: the meter holds at ResumeSuspicion
 
         public const float FarDistanceFactor = 0.15f;  // factor at MaxDistance (1.0 at MinDistance or closer)
 
@@ -44,6 +45,11 @@ namespace tijlovichy.FoliageVision
 
         public const float ShotBonus = 0.6f;           // meter added per shot the bot sees
         public const float SuppressedShotBonus = 0.3f;
+
+        // The lowest the meter may drain to: half while the bot remembers you, else empty.
+        // (PLC analogy: a TOF timer started at the latch reset; while it runs, a MAX block holds the integrator at 0.5.)
+        public static float Floor(BotEnemyState state, float now) =>
+            now < state.MemoryUntil ? ResumeSuspicion : 0f;
 
         public static float Distance(float distance)
         {

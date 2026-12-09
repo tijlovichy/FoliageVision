@@ -15,8 +15,10 @@ Lets SAIN bots notice you through bushes and other foliage, but gradually, throu
 per bot. While you're hidden by foliage and a bot looks your way, its meter fills; when it's full, the bot
 has spotted you and can see and shoot through the foliage. A bot that already sees you in the open
 keeps tracking you when you step into a bush. Bots lose you once they haven't actually seen you for
-2 seconds (you went behind a wall, or they looked away); their meter then drops to half.
-Solid objects behind the foliage (walls, rocks, tree trunks) still block vision.
+2 seconds (you went behind a wall, or they looked away) or you walk out of range. The bot then
+remembers you for 5 minutes: its meter stays at half, and only after that drains back to 0.
+Solid objects behind the foliage (walls, rocks, tree trunks) still block vision, and so does more than
+6 m of foliage (about three bushes): nobody sees through that, even a bot that had already spotted you.
 
 How fast the meter fills depends on:
 - **distance** (beyond 50 m: never)
