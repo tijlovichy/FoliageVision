@@ -142,6 +142,9 @@ namespace tijlovichy.FoliageVision
         //  - backward ray (you -> first hit): gives where each bush ENDS
         // thickness = sum over all bushes of (end - start) = metres of foliage the bot looks through.
         // If you sit INSIDE a bush, the backward ray starts inside it and doesn't hit it: then it "ends" at you.
+        // The mask SAIN's LineOfSight ray uses: terrain and solid objects, without grass.
+        private static int SolidMask => LayersMaskController.HighPolyWithTerrainNoGrassMask;
+
         public static bool OnlyFoliageInTheWay(RaycastHit firstHit, Vector3 target, int mask,
             out string blocker, out float thickness)
         {
@@ -161,6 +164,24 @@ namespace tijlovichy.FoliageVision
                 return true;
             }
             Vector3 dir = toTarget / distance;
+
+            // Whole-line solid check. SAIN's Vision ray uses the AI mask, which only contains bushes
+            // and trees: it never hits terrain, walls or rocks. So "only foliage on the AI mask" can
+            // still mean "behind a hill". Cast the bot's real line of sight (eye -> you) against
+            // solid geometry; anything there that isn't foliage blocks. The eye position isn't passed
+            // in, but the ray started firstHit.distance before the first hit, along the same line.
+            Vector3 eye = firstHit.point - dir * firstHit.distance;
+            float lineLength = firstHit.distance + distance;
+            int solids = Physics.RaycastNonAlloc(eye, dir, ForwardHits, lineLength - 0.06f, SolidMask);
+            for (int i = 0; i < solids; i++)
+            {
+                Collider c = ForwardHits[i].collider;
+                if (c != null && !IsFoliage(c))
+                {
+                    blocker = Describe(c);
+                    return false;
+                }
+            }
 
             int entries = 0;
             EntryColliders[entries] = firstHit.collider;

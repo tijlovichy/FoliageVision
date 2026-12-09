@@ -229,11 +229,11 @@ namespace tijlovichy.FoliageVision
                 }
             }
 
-            // ── Latch reset (off-delay timer): neither seen nor hidden in foliage for ForgetDelay s,
-            // e.g. you went behind a wall. The bot stays a bit suspicious afterwards. ──
-            if (state.Spotted
-                && now - state.LastFoliageTime > FoliageVisionCore.ForgetDelay
-                && now - state.LastSeenTime > FoliageVisionCore.ForgetDelay)
+            // ── Latch reset (off-delay timer): the bot hasn't actually seen you for ForgetDelay s,
+            // e.g. you went behind a wall or it looked away. While spotted, a bush is see-through,
+            // so a bot that faces you through foliage keeps IsVisible true and keeps the latch.
+            // The bot stays a bit suspicious afterwards. ──
+            if (state.Spotted && now - state.LastSeenTime > FoliageVisionCore.ForgetDelay)
             {
                 state.Spotted = false;
                 state.Suspicion = SuspicionMeter.ResumeSuspicion;

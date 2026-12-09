@@ -14,8 +14,8 @@
 Lets SAIN bots notice you through bushes and other foliage, but gradually, through a **suspicion meter**
 per bot. While you're hidden by foliage and a bot looks your way, its meter fills; when it's full, the bot
 has spotted you and can see and shoot through the foliage. A bot that already sees you in the open
-keeps tracking you when you step into a bush. Bots lose you once they have neither seen you nor had you
-in foliage in front of them for 2 seconds (for example, you went behind a wall).
+keeps tracking you when you step into a bush. Bots lose you once they haven't actually seen you for
+2 seconds (you went behind a wall, or they looked away); their meter then drops to half.
 Solid objects behind the foliage (walls, rocks, tree trunks) still block vision.
 
 How fast the meter fills depends on:
@@ -26,6 +26,7 @@ How fast the meter fills depends on:
 - **shooting**: each shot a bot sees you fire from the foliage gives a big jump
 
 Foliage is recognised by EFT's own bullet-material label (`GrassHigh` / `GrassLow`), with object names as fallback.
+A bush only counts if the bot's whole line of sight to you is free of terrain and solid objects.
 
 How it hooks into SAIN and EFT (see the comments in the code for details):
 - `RaycastPatch` (prefix on SAIN's `EnemyPartDataClass.SetLineOfSight`): detects foliage-only hits and their thickness;
