@@ -43,6 +43,7 @@ namespace tijlovichy.FoliageVision
         public float Suspicion;                  // the meter, 0..1
         public float LastTickTime = -1f;
         public float LastFoliageTime = -999f;    // last time an eye ray was blocked ONLY by foliage
+        public float LastSeenTime = -999f;       // last time the bot actually saw you (EFT's IsVisible)
         public float FoliageThickness;           // metres of foliage, smoothed over recent rays
         public int ShotsSeen = -1;               // your shot counter at the last check (-1 = not synced yet)
 
@@ -149,7 +150,7 @@ namespace tijlovichy.FoliageVision
     [HarmonyPatch]
     public static class ShotPatch
     {
-        public static readonly ConditionalWeakTable<Player, ShotRecord> Shots = new ConditionalWeakTable<Player, ShotRecord>();
+        private static readonly ConditionalWeakTable<Player, ShotRecord> Shots = new ConditionalWeakTable<Player, ShotRecord>();
 
         public static MethodBase TargetMethod() => AccessTools.Method(typeof(Player), "OnMakingShot");
 
@@ -215,12 +216,28 @@ namespace tijlovichy.FoliageVision
             bool hiddenByFoliage = now - state.LastFoliageTime <= FoliageVisionCore.FoliageMemory;
             string botName = __instance.Player?.Profile?.Nickname ?? "?";
 
-            // ── Latch reset (off-delay timer). The bot stays a bit suspicious afterwards. ──
-            if (state.Spotted && now - state.LastFoliageTime > FoliageVisionCore.ForgetDelay)
+            // ── Tracking: a bot that already sees you (e.g. in the open) keeps you when you step into a bush. ──
+            // Setting the latch here means RaycastPatch clears the foliage hits from the very first ray in the bush.
+            if (__instance.IsVisible)
+            {
+                state.LastSeenTime = now;
+                if (!state.Spotted)
+                {
+                    state.Spotted = true;
+                    state.Suspicion = 1f;
+                    Plugin.LogSource.LogInfo($"{botName} sees you at {distance:0.0} m: tracking you into foliage");
+                }
+            }
+
+            // ── Latch reset (off-delay timer): neither seen nor hidden in foliage for ForgetDelay s,
+            // e.g. you went behind a wall. The bot stays a bit suspicious afterwards. ──
+            if (state.Spotted
+                && now - state.LastFoliageTime > FoliageVisionCore.ForgetDelay
+                && now - state.LastSeenTime > FoliageVisionCore.ForgetDelay)
             {
                 state.Spotted = false;
                 state.Suspicion = SuspicionMeter.ResumeSuspicion;
-                Plugin.LogSource.LogInfo($"{botName}: you were out of foliage for {FoliageVisionCore.ForgetDelay} s at {distance:0.0} m, latch reset");
+                Plugin.LogSource.LogInfo($"{botName}: lost sight of you for {FoliageVisionCore.ForgetDelay} s at {distance:0.0} m, latch reset");
             }
 
             // ── Meter: fill while you are hidden in foliage AND the bot looks your way, else drain ──
