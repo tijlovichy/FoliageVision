@@ -142,11 +142,18 @@ namespace tijlovichy.FoliageVision
         //  - backward ray (you -> first hit): gives where each bush ENDS
         // thickness = sum over all bushes of (end - start) = metres of foliage the bot looks through.
         // If you sit INSIDE a bush, the backward ray starts inside it and doesn't hit it: then it "ends" at you.
+        //
+        // checkSolids: also cast the whole line against solid geometry. Only needed for SAIN's Vision
+        //   ray: its AI mask holds just bush and tree colliders, so it can never hit a hill or a wall.
+        //   The LineOfSight and Shoot masks already contain solids, so for them it would be a wasted ray.
+        // measureThickness: false skips the backward ray when nobody needs the thickness
+        //   (Shoot rays, and every ray once the bot has spotted you).
+
         // The mask SAIN's LineOfSight ray uses: terrain and solid objects, without grass.
         private static int SolidMask => LayersMaskController.HighPolyWithTerrainNoGrassMask;
 
         public static bool OnlyFoliageInTheWay(RaycastHit firstHit, Vector3 target, int mask,
-            out string blocker, out float thickness)
+            bool checkSolids, bool measureThickness, out string blocker, out float thickness)
         {
             blocker = "";
             thickness = 0f;
@@ -170,16 +177,19 @@ namespace tijlovichy.FoliageVision
             // still mean "behind a hill". Cast the bot's real line of sight (eye -> you) against
             // solid geometry; anything there that isn't foliage blocks. The eye position isn't passed
             // in, but the ray started firstHit.distance before the first hit, along the same line.
-            Vector3 eye = firstHit.point - dir * firstHit.distance;
-            float lineLength = firstHit.distance + distance;
-            int solids = Physics.RaycastNonAlloc(eye, dir, ForwardHits, lineLength - 0.06f, SolidMask);
-            for (int i = 0; i < solids; i++)
+            if (checkSolids)
             {
-                Collider c = ForwardHits[i].collider;
-                if (c != null && !IsFoliage(c))
+                Vector3 eye = firstHit.point - dir * firstHit.distance;
+                float lineLength = firstHit.distance + distance;
+                int solids = Physics.RaycastNonAlloc(eye, dir, ForwardHits, lineLength - 0.06f, SolidMask);
+                for (int i = 0; i < solids; i++)
                 {
-                    blocker = Describe(c);
-                    return false;
+                    Collider c = ForwardHits[i].collider;
+                    if (c != null && !IsFoliage(c))
+                    {
+                        blocker = Describe(c);
+                        return false;
+                    }
                 }
             }
 
@@ -197,6 +207,7 @@ namespace tijlovichy.FoliageVision
                 if (!IsFoliage(c))
                 {
                     blocker = Describe(c);
+                    ClearEntries(entries);
                     return false;                    // a wall / rock / trunk behind the bush
                 }
                 if (IndexOf(c, entries) < 0 && entries < EntryColliders.Length)
@@ -204,6 +215,12 @@ namespace tijlovichy.FoliageVision
                     EntryColliders[entries] = c;
                     EntryDistances[entries++] = ForwardHits[i].distance + 0.01f;
                 }
+            }
+
+            if (!measureThickness)
+            {
+                ClearEntries(entries);
+                return true;
             }
 
             // Backward: from you to the first hit
@@ -224,6 +241,12 @@ namespace tijlovichy.FoliageVision
             }
             thickness = Mathf.Min(thickness, 10f);
             return true;
+        }
+
+        private static void ClearEntries(int count)
+        {
+            for (int i = 0; i < count; i++)
+                EntryColliders[i] = null;            // don't keep objects alive through the static array
         }
 
         private static int IndexOf(Collider c, int count)

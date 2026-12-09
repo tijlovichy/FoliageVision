@@ -63,6 +63,9 @@ namespace tijlovichy.FoliageVision
         public float EftSpeedRatio = 1f;
         public float EftPenetration;
         public bool EftIsGreen;
+
+        // SAIN's gate this frame (view cone AND a clear ray), written by LatchPatch for the EFT patch
+        public bool SainCanSee;
     }
 
     internal static class FoliageVisionCore
@@ -122,20 +125,28 @@ namespace tijlovichy.FoliageVision
             if (!FoliageVisionCore.PartStates.TryGetValue(__instance, out BotEnemyState state) || !state.InRange)
                 return;                                  // not the human player, or too far away
 
+            bool shootRay = type == ERaycastCheck.Shoot;
+            if (shootRay && !state.Spotted)
+                return;                                  // Shoot rays only matter once spotted (to aim through the bush)
+
+            // Thickness only feeds the meter, which is full once spotted: skip the extra ray then.
+            bool measure = !shootRay && !state.Spotted;
             if (!FoliageDetection.OnlyFoliageInTheWay(raycastHit, castPoint, FoliageVisionCore.MaskFor(type),
+                    checkSolids: type == ERaycastCheck.Vision, measureThickness: measure,
                     out string blocker, out float thickness))
             {
-                if (type != ERaycastCheck.Shoot)
+                if (!shootRay)
                     state.LastBlocker = blocker;
                 return;                                  // something solid blocks: leave it to SAIN
             }
 
-            if (type != ERaycastCheck.Shoot)             // only the eye rays decide "hidden by foliage"
+            if (!shootRay)                               // only the eye rays decide "hidden by foliage"
             {
                 state.LastFoliageTime = time;
                 state.LastFoliageName = raycastHit.collider.name;
                 // Smooth: rays go to random points on random body parts, so single values jump around.
-                state.FoliageThickness = Mathf.Lerp(state.FoliageThickness, thickness, 0.3f);
+                if (measure)
+                    state.FoliageThickness = Mathf.Lerp(state.FoliageThickness, thickness, 0.3f);
             }
 
             if (state.Spotted)
@@ -200,14 +211,17 @@ namespace tijlovichy.FoliageVision
             UpdateSpeed(state, enemyPlayer.Position, dt);
 
             float distance = Vector3.Distance(__instance.Player.Position, enemyPlayer.Position);
+            string botName = __instance.Player?.Profile?.Nickname ?? "?";
+            int shots = ShotPatch.CountFor(enemyPlayer);
             state.InRange = distance <= FoliageVisionCore.MaxDistance;
             if (!state.InRange)
             {
                 state.Suspicion = 0f;
+                state.ShotsSeen = shots;                 // shots fired out of range must not count later
                 if (state.Spotted)
                 {
                     state.Spotted = false;               // don't keep seeing through bushes from far away
-                    Plugin.LogSource.LogInfo($"Out of range at {distance:0.0} m: latch reset");
+                    Plugin.LogSource.LogInfo($"{botName}: out of range at {distance:0.0} m, latch reset");
                 }
                 return;
             }
@@ -215,8 +229,8 @@ namespace tijlovichy.FoliageVision
             // ── Inputs ──
             Enemy enemy = EnemyRef(__instance);
             bool inViewCone = __instance.Angles.CanBeSeen;
+            state.SainCanSee = inViewCone && __instance.EnemyParts.CanBeSeen;
             bool hiddenByFoliage = now - state.LastFoliageTime <= FoliageVisionCore.FoliageMemory;
-            string botName = __instance.Player?.Profile?.Nickname ?? "?";
 
             // ── Tracking: a bot that already sees you (e.g. in the open) keeps you when you step into a bush. ──
             // Setting the latch here means RaycastPatch clears the foliage hits from the very first ray in the bush.
@@ -265,7 +279,6 @@ namespace tijlovichy.FoliageVision
             }
 
             // ── Shots: a one-time bump per shot the bot can see you fire from the foliage ──
-            int shots = ShotPatch.CountFor(enemyPlayer);
             if (state.ShotsSeen >= 0 && shots > state.ShotsSeen && hiddenByFoliage && inViewCone && !state.Spotted)
             {
                 float bonus = SuspicionMeter.ShotBonusFor(enemy) * (shots - state.ShotsSeen);
@@ -334,6 +347,12 @@ namespace tijlovichy.FoliageVision
         private static AccessTools.FieldRef<object, bool> IsGreen;
         private static AccessTools.FieldRef<object, IPlayer> PartEnemyPlayer;
 
+        // EFT runs CheckLineOfSight per bot, per enemy, per body part, every frame. Looking the state up
+        // through SAIN (bot by profile id, then enemy by profile id) each time is two dictionary lookups
+        // with string keys; this remembers the answer per EnemyPartVision object instead.
+        private static readonly ConditionalWeakTable<object, BotEnemyState> StateCache =
+            new ConditionalWeakTable<object, BotEnemyState>();
+
         // Harmony calls Prepare() first: returning false skips this patch instead of crashing the mod.
         public static bool Prepare()
         {
@@ -347,6 +366,8 @@ namespace tijlovichy.FoliageVision
                 PenetrationDepth = AccessTools.FieldRefAccess<float>(_partVisionType, "_obstaclePenetrationDepth");
                 IsGreen = AccessTools.FieldRefAccess<bool>(_partVisionType, "_isGreen");
                 PartEnemyPlayer = AccessTools.FieldRefAccess<IPlayer>(partType, "<EnemyPlayer>k__BackingField");
+                if (TargetMethod() == null)
+                    throw new System.MissingMethodException("EnemyPartVision.CheckLineOfSight");
                 return true;
             }
             catch (System.Exception e)
@@ -369,14 +390,27 @@ namespace tijlovichy.FoliageVision
         [HarmonyPostfix]
         public static void Postfix(object __instance, BotOwner owner, object part, ref float visibilityChangeSpeedK, float __state)
         {
-            IPlayer enemyPlayer = PartEnemyPlayer(part);
-            if (owner == null || enemyPlayer == null || enemyPlayer.IsAI)
+            if (owner == null || part == null)
                 return;
-            if (!SAINEnableClass.GetSAIN(owner.ProfileId, out BotComponent bot))
-                return;
-            Enemy enemy = bot.EnemyController?.GetEnemy(enemyPlayer.ProfileId, false);
-            if (enemy == null || !FoliageVisionCore.States.TryGetValue(enemy.Vision, out BotEnemyState state))
-                return;
+            // A cached state is only trusted while LatchPatch still ticks it: if SAIN dropped and
+            // re-added this enemy, it has a new state and the old one stops updating.
+            if (StateCache.TryGetValue(__instance, out BotEnemyState state) && Time.time - state.LastTickTime > 1f)
+            {
+                StateCache.Remove(__instance);
+                state = null;
+            }
+            if (state == null)
+            {
+                IPlayer enemyPlayer = PartEnemyPlayer(part);
+                if (enemyPlayer == null || enemyPlayer.IsAI)
+                    return;
+                if (!SAINEnableClass.GetSAIN(owner.ProfileId, out BotComponent bot))
+                    return;
+                Enemy enemy = bot.EnemyController?.GetEnemy(enemyPlayer.ProfileId, false);
+                if (enemy == null || !FoliageVisionCore.States.TryGetValue(enemy.Vision, out state))
+                    return;                               // not set up yet: try again next frame
+                StateCache.Add(__instance, state);
+            }
 
             // Diagnostic: what EFT decided on its own
             state.EftLineOfSight = HasLineOfSight(__instance);
@@ -386,7 +420,7 @@ namespace tijlovichy.FoliageVision
 
             if (!state.Spotted || !state.InRange)
                 return;                                   // not spotted: EFT's normal foliage rules apply
-            if (!enemy.Vision.Angles.CanBeSeen || !enemy.Vision.EnemyParts.CanBeSeen)
+            if (!state.SainCanSee)
                 return;                                   // SAIN says no (looking away / solid cover)
 
             HasLineOfSight(__instance) = true;
