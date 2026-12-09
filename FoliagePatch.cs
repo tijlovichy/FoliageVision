@@ -44,6 +44,7 @@ namespace tijlovichy.FoliageVision
         public float LastTickTime = -1f;
         public float LastFoliageTime = -999f;    // last time an eye ray was blocked ONLY by foliage
         public float LastSeenTime = -999f;       // last time the bot actually saw you (EFT's IsVisible)
+        public float SpottedTime = -999f;        // when the latch was last set
         public float FoliageThickness;           // metres of foliage, smoothed over recent rays
         public int ShotsSeen = -1;               // your shot counter at the last check (-1 = not synced yet)
 
@@ -69,7 +70,8 @@ namespace tijlovichy.FoliageVision
         // ── Tuning (hard-coded for now; later these become F12 config entries) ──
         public const float MinDistance = 10f;      // closest distance band for the meter
         public const float MaxDistance = 50f;      // farther than this: no foliage spotting at all
-        public const float ForgetDelay = 2f;       // seconds out of "hidden by foliage" before the latch resets
+        public const float ForgetDelay = 2f;       // seconds without seeing you before the latch resets
+        public const float AcquireGrace = 3f;      // after the meter fills, EFT gets this long to turn IsVisible on
         public const float FoliageMemory = 0.5f;   // a foliage-only hit counts as "hidden" for this long
 
         // Diagnostic logging: once per second per bot within MaxDistance. Set to false once it works.
@@ -224,6 +226,7 @@ namespace tijlovichy.FoliageVision
                 if (!state.Spotted)
                 {
                     state.Spotted = true;
+                    state.SpottedTime = now;
                     state.Suspicion = 1f;
                     Plugin.LogSource.LogInfo($"{botName} sees you at {distance:0.0} m: tracking you into foliage");
                 }
@@ -232,8 +235,11 @@ namespace tijlovichy.FoliageVision
             // ── Latch reset (off-delay timer): the bot hasn't actually seen you for ForgetDelay s,
             // e.g. you went behind a wall or it looked away. While spotted, a bush is see-through,
             // so a bot that faces you through foliage keeps IsVisible true and keeps the latch.
-            // The bot stays a bit suspicious afterwards. ──
-            if (state.Spotted && now - state.LastSeenTime > FoliageVisionCore.ForgetDelay)
+            // The bot stays a bit suspicious afterwards.
+            // Not during the first AcquireGrace s after the meter filled: EFT only turns IsVisible on a
+            // moment after the bush becomes see-through, so without this the latch reset at once. ──
+            bool acquiring = now - state.SpottedTime < FoliageVisionCore.AcquireGrace;
+            if (state.Spotted && !acquiring && now - state.LastSeenTime > FoliageVisionCore.ForgetDelay)
             {
                 state.Spotted = false;
                 state.Suspicion = SuspicionMeter.ResumeSuspicion;
@@ -274,6 +280,7 @@ namespace tijlovichy.FoliageVision
             if (!state.Spotted && state.Suspicion >= 1f)
             {
                 state.Spotted = true;
+                state.SpottedTime = now;
                 Plugin.LogSource.LogInfo($"{botName} spotted you in foliage at {distance:0.0} m");
             }
 
