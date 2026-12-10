@@ -29,7 +29,9 @@ a bot raises its meter even when it looks away, but noise alone only gets it to 
 to see you to spot you. Bots looking for cover also check solid objects first: a bush counts as 15 m
 farther away than it is, so a bot only hides in a shrub when nothing solid is close. For this, a
 bush's woody stem collider counts as part of the bush (by its name, e.g. `filbert`), while a tree trunk
-stays solid.
+stays solid. SAIN only accepts a cover spot if the object hides the bot, and it tests that at the top of
+the object; for a tall tree that is the thin tip, so trees were refused. The mod tests tall solid cover at
+1.5 m (a standing bot's body) instead, so thick trunks now count as cover.
 
 How fast the meter fills depends on:
 - **distance** (beyond 50 m: never)
@@ -42,7 +44,8 @@ How fast the meter fills depends on:
 Every value above can be changed in-game in the F12 menu (BepInEx Configuration Manager), under
 FoliageVision: distances, fill and drain times, every factor, memory time, the repeat-spot multiplier,
 the see-through cutoff, the aim scatter, squad sharing, rustling and the cover penalty. There is also an on/off switch and a diagnostic log switch
-(off by default; turn it on when tuning: it also shows which bushes make up the measured thickness).
+(off by default; turn it on when tuning: it also shows which bushes make up the measured thickness, and
+every 5 s how many solid and bush cover spots SAIN accepted and why it refused solid ones).
 Changes apply immediately, no restart needed.
 
 Foliage is recognised by EFT's own bullet-material label (`GrassHigh` / `GrassLow`), with object names as fallback.
@@ -56,6 +59,8 @@ How it hooks into SAIN and EFT (see the comments in the code for details):
 - `ShotPatch` (postfix on EFT's `Player.OnMakingShot`): counts your shots.
 - `AimScatterPatch` (postfix on EFT's `BotAimingData.UpdateEndTargetPoint`): adds aim error through thick foliage.
 - `CoverPriorityPatch` (postfix on SAIN's `SainBotCoverData.HandleLists`): ranks foliage lower when bots pick cover.
+- `TreeCoverCheckPatch` (prefix on SAIN's `CoverAnalyzer.CheckLineOfSightToTarget`): tests tall solid cover such as tree trunks at body height.
+- `CoverStatsPatch` (postfix on SAIN's `CoverAnalyzer.CheckCreateNewCoverPoint`): counts accepted and refused cover for the diagnostic log.
 
 ---
 

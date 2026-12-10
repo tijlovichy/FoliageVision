@@ -33,6 +33,8 @@ namespace tijlovichy.FoliageVision
     //  - ShotPatch (on Player.OnMakingShot): counts your shots, for the shooting bonus.
     //  - AimScatterPatch (on EFT's BotAimingData.UpdateEndTargetPoint): worse aim through thick foliage.
     //  - CoverPriorityPatch (on SAIN's SainBotCoverData.HandleLists): bots check solid cover before bushes.
+    //  - TreeCoverCheckPatch (on SAIN's CoverAnalyzer.CheckLineOfSightToTarget): tree trunks are tested at body height.
+    //  - CoverStatsPatch (on SAIN's CoverAnalyzer.CheckCreateNewCoverPoint): diagnostic counts of accepted/refused cover.
     //
     // PLC analogy:
     //  - RaycastPatch is the input card: it conditions the raw sensor signal.
@@ -627,7 +629,125 @@ namespace tijlovichy.FoliageVision
                          .Append(bush ? " m (bush)" : " m");
                 }
                 Plugin.LogSource.LogInfo($"[Cover] {foliage} of {n} cover colliders are bushes (ranked {penalty:0} m farther away). Checked first: {first}");
+                Plugin.LogSource.LogInfo($"[Cover] last 5 s: {CoverStats.Report()}");
+                CoverStats.Reset();
             }
+        }
+    }
+
+    // ── Diagnostics: which candidates SAIN accepted as cover, and why it refused the solid ones ──
+    // Only counts while the diagnostic log is on. CoverPriorityPatch prints and resets it every 5 s.
+    internal static class CoverStats
+    {
+        public static int SolidOk, SolidFail, BushOk, BushFail;
+        public static readonly Dictionary<string, int> SolidReasons = new Dictionary<string, int>();
+
+        public static void Reset()
+        {
+            SolidOk = SolidFail = BushOk = BushFail = 0;
+            SolidReasons.Clear();
+        }
+
+        public static string Report()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.Append($"accepted {SolidOk} solid + {BushOk} bush, refused {SolidFail} solid + {BushFail} bush");
+            if (SolidReasons.Count > 0)
+            {
+                sb.Append(". Solid refused because:");
+                foreach (var pair in SolidReasons)
+                    sb.Append(' ').Append(pair.Key).Append(' ').Append(pair.Value);
+            }
+            return sb.ToString();
+        }
+    }
+
+    [HarmonyPatch(typeof(CoverAnalyzer), nameof(CoverAnalyzer.CheckCreateNewCoverPoint))]
+    public static class CoverStatsPatch
+    {
+        [HarmonyPostfix]
+        public static void Postfix(Collider collider, bool __result, ref string reason)
+        {
+            if (!FoliageVisionCore.DiagnosticLog || collider == null)
+                return;
+            bool bush = FoliageDetection.IsBushForCover(collider);
+            if (__result)
+            {
+                if (bush) CoverStats.BushOk++; else CoverStats.SolidOk++;
+                return;
+            }
+            if (bush)
+            {
+                CoverStats.BushFail++;
+                return;
+            }
+            CoverStats.SolidFail++;
+            string key = string.IsNullOrEmpty(reason) ? "unknown" : reason;
+            CoverStats.SolidReasons.TryGetValue(key, out int count);
+            CoverStats.SolidReasons[key] = count + 1;
+        }
+    }
+
+    // ── Tree trunks: check cover at body height, not at the top of the tree ──
+    //
+    // Before SAIN accepts a cover point it fires 5 rays from the point toward you, and every ray must hit
+    // the cover object. It fires them at the TOP of the object's bounding box (height minus 0.25 m), and
+    // only 3 m far. For a bush or a wall that is about head height. For a 15-20 m tree it is the thin tip
+    // of the trunk, high in the air: the rays miss, the tree is refused, and the bot falls back to the
+    // next candidate, often a bush. So our sort put trees first, but SAIN then threw them out.
+    //
+    // For solid colliders taller than a standing bot we run the same 5-ray test at 1.5 m, where the bot's
+    // body actually is. A thin pole still fails (the rays scatter 0.25 m sideways), a thick trunk passes.
+    // Bushes and short cover keep SAIN's own test.
+    //
+    // PLC analogy: the presence sensor was mounted at the top of the machine guard instead of at the
+    // height of the part; we move the sensor, not the logic.
+    [HarmonyPatch]
+    public static class TreeCoverCheckPatch
+    {
+        private const float CheckHeight = 1.5f;     // centre of the rays above the cover point (standing chest/head)
+        private const float SphereRadius = 0.25f;   // same random scatter as SAIN
+
+        public static bool Prepare()
+        {
+            if (TargetMethod() != null)
+                return true;
+            Plugin.LogSource.LogWarning("Tree cover patch disabled: SAIN's CoverAnalyzer.CheckLineOfSightToTarget not found");
+            return false;
+        }
+
+        public static MethodBase TargetMethod() =>
+            AccessTools.Method(typeof(CoverAnalyzer), "CheckLineOfSightToTarget");
+
+        [HarmonyPrefix]
+        public static bool Prefix(Vector3 position, Vector3 targetPosition, Collider collider, int maxIterations, ref bool __result)
+        {
+            if (!Settings.Enabled.Value || !Settings.CoverPriority.Value || collider == null)
+                return true;                                   // run SAIN's own test
+            Bounds bounds = collider.bounds;
+            if (bounds.size.y <= CheckHeight + SphereRadius)
+                return true;                                   // short cover: SAIN already tests at body height
+            if (FoliageDetection.IsBushForCover(collider))
+                return true;
+
+            // The point may sit farther than SAIN's 3 m from the trunk when the collider is wide.
+            Vector3 toCentre = bounds.center - position;
+            toCentre.y = 0f;
+            float maxDistance = Mathf.Max(3f, toCentre.magnitude + 1f);
+
+            Vector3 raisedTarget = targetPosition + Vector3.up;
+            for (int i = 0; i < maxIterations; i++)
+            {
+                Vector3 origin = position + Vector3.up * CheckHeight + Random.onUnitSphere * SphereRadius;
+                Ray ray = new Ray(origin, raisedTarget - origin);
+                if (!collider.Raycast(ray, out _, maxDistance))
+                {
+                    __result = false;                          // a ray got past: you could see the bot
+                    return false;
+                }
+            }
+            __result = true;
+            return false;                                      // skip SAIN's test, use ours
         }
     }
 
