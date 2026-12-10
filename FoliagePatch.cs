@@ -43,6 +43,8 @@ namespace tijlovichy.FoliageVision
     internal class BotEnemyState
     {
         public bool InRange;                     // written by the latch, read by the raycast patch
+        public bool InViewCone;                  // written by the latch: is the bot looking your way?
+        public float LastMeasureTime = -999f;    // last time RaycastPatch measured an eye ray (before spotted)
         public bool Spotted;                     // the latch
         public float Suspicion;                  // the meter, 0..1
         public float LastTickTime = -1f;
@@ -92,6 +94,9 @@ namespace tijlovichy.FoliageVision
         public static float AcquireGrace => Settings.AcquireGrace.Value;     // after the meter fills, EFT gets this long to turn IsVisible on
         public static float FoliageMemory => Settings.FoliageMemory.Value;   // a foliage-only hit counts as "hidden" for this long
         public static float MaxSeeThrough => Settings.MaxSeeThrough.Value;   // metres of foliage; thicker = no one sees through
+
+        // Before a bot has spotted you, measure at most one of its eye rays per this many seconds (see RaycastPatch).
+        public const float MeasureInterval = 0.1f;
 
         // Aim scatter: behind more than ScatterStart m of foliage a spotted bot's aim point wanders,
         // growing linearly to MaxScatter m at MaxSeeThrough (it can't see you exactly where you are).
@@ -156,8 +161,18 @@ namespace tijlovichy.FoliageVision
                 return;                                  // not the human player, or too far away
 
             bool shootRay = type == ERaycastCheck.Shoot;
-            if (shootRay && !state.Spotted)
-                return;                                  // Shoot rays only matter once spotted (to aim through the bush)
+            if (!state.Spotted)
+            {
+                if (shootRay)
+                    return;                              // Shoot rays only matter once spotted (to aim through the bush)
+                // Before the bot has spotted you, the eye rays only feed the meter. That needs no extra raycasts:
+                //  - while the bot looks away (the meter can't fill then anyway; rustling needs no rays), and
+                //  - more often than MeasureInterval: SAIN fires ~30 rays/s per body part, the meter needs ~10/s.
+                // Once spotted every ray is checked, because each one decides whether THAT body part is seen.
+                if (!state.InViewCone || time - state.LastMeasureTime < FoliageVisionCore.MeasureInterval)
+                    return;
+                state.LastMeasureTime = time;
+            }
 
             // Thickness is measured on the eye rays only (also once spotted, for the MaxSeeThrough cutoff);
             // Shoot rays reuse that value.
@@ -283,6 +298,7 @@ namespace tijlovichy.FoliageVision
             // ── Inputs ──
             Enemy enemy = EnemyRef(__instance);
             bool inViewCone = __instance.Angles.CanBeSeen;
+            state.InViewCone = inViewCone;
             state.SainCanSee = inViewCone && __instance.EnemyParts.CanBeSeen;
             bool hiddenByFoliage = now - state.LastFoliageTime <= FoliageVisionCore.FoliageMemory;
             // Thickness is only measured while you are hidden, so outside foliage the value is stale: ignore it then.
