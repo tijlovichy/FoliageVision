@@ -4,6 +4,8 @@ using SAIN;
 using SAIN.Components;
 using SAIN.Models.Enums;
 using SAIN.SAINComponent.Classes.EnemyClasses;
+using SAIN.SAINComponent.SubComponents.CoverFinder;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using UnityEngine;
@@ -29,6 +31,8 @@ namespace tijlovichy.FoliageVision
     //  - EftLineOfSightPatch (on EFT's EnemyPartVision.CheckLineOfSight): EFT has its own foliage
     //    penalty behind SAIN's. Once spotted, we undo it too.
     //  - ShotPatch (on Player.OnMakingShot): counts your shots, for the shooting bonus.
+    //  - AimScatterPatch (on EFT's BotAimingData.UpdateEndTargetPoint): worse aim through thick foliage.
+    //  - CoverPriorityPatch (on SAIN's SainBotCoverData.HandleLists): bots check solid cover before bushes.
     //
     // PLC analogy:
     //  - RaycastPatch is the input card: it conditions the raw sensor signal.
@@ -58,6 +62,9 @@ namespace tijlovichy.FoliageVision
         public float LastDiagTime = -999f;
         public string LastFoliageName = "";
         public string LastBlocker = "";
+        public string ThicknessBreakdown = "";   // which bushes the last measured eye ray went through
+        public string RustleBush;                // the bush you rustled in this tick (null = not rustling)
+        public float RustleRateNow;
         public float Rate, DistanceF, ThicknessF, StanceF, MovementF, LightF, RepeatF;
 
         // What EFT's own vision said in its last CheckLineOfSight, BEFORE we override it
@@ -169,6 +176,8 @@ namespace tijlovichy.FoliageVision
                 state.LastFoliageName = raycastHit.collider.name;
                 // Smooth: rays go to random points on random body parts, so single values jump around.
                 state.FoliageThickness = Mathf.Lerp(state.FoliageThickness, thickness, 0.3f);
+                if (FoliageVisionCore.DiagnosticLog)
+                    state.ThicknessBreakdown = FoliageDetection.LastBreakdown;
             }
 
             if (state.Spotted && state.FoliageThickness <= FoliageVisionCore.MaxSeeThrough)
@@ -293,6 +302,7 @@ namespace tijlovichy.FoliageVision
                     state.Suspicion = 1f;
                     state.SpotCount++;
                     Plugin.LogSource.LogInfo($"{botName} sees you at {distance:0.0} m: tracking you into foliage (spot #{state.SpotCount})");
+                    ShareWithSquad(__instance, enemyPlayer, now, botName);
                 }
             }
 
@@ -312,6 +322,21 @@ namespace tijlovichy.FoliageVision
                 Plugin.LogSource.LogInfo($"{botName}: {why} at {distance:0.0} m, latch reset, remembers you for {SuspicionMeter.MemoryTime:0} s");
             }
 
+            // ── Rustling: moving through foliage makes noise. The bot hears it even when it looks away,
+            // but noise alone only fills the meter up to RustleCap: it still has to SEE you to spot you. ──
+            state.RustleBush = null;
+            state.RustleRateNow = 0f;
+            float rustleRange = Settings.RustleRange.Value;
+            if (!state.Spotted && Settings.RustleRate.Value > 0f && distance <= rustleRange
+                && state.EnemySpeed >= Settings.RustleSpeed.Value
+                && FoliageDetection.InsideFoliage(enemyPlayer, out state.RustleBush))
+            {
+                // full rate up to MinDistance, fading to 0 at RustleRange (InverseLerp clamps 0..1)
+                state.RustleRateNow = Settings.RustleRate.Value
+                    * Mathf.InverseLerp(rustleRange, FoliageVisionCore.MinDistance, distance);
+            }
+            bool rustling = state.RustleBush != null;
+
             // ── Meter: fill while you are hidden in see-through foliage AND the bot looks your way, else drain.
             // Once spotted the meter is full, so the factors aren't worked out at all. ──
             state.Rate = 0f;
@@ -327,13 +352,18 @@ namespace tijlovichy.FoliageVision
                              * state.RepeatF / SuspicionMeter.BaseTimeToSpot;
                 state.Suspicion += state.Rate * dt;
             }
-            else if (!state.Spotted)
+            else if (!state.Spotted && !rustling)
             {
                 // Drain, but not below half while the bot remembers you (after MemoryTime it drains to 0).
                 float floor = SuspicionMeter.Floor(state, now);
                 if (state.Suspicion > floor)
                     state.Suspicion = Mathf.Max(floor, state.Suspicion - dt / SuspicionMeter.DrainTime);
             }
+
+            // Noise on top, never pushing the meter past RustleCap (and never lowering it).
+            float rustleCap = Settings.RustleCap.Value;
+            if (rustling && state.Suspicion < rustleCap)
+                state.Suspicion = Mathf.Min(rustleCap, state.Suspicion + state.RustleRateNow * dt);
 
             // ── Shots: a one-time bump per shot the bot can see you fire from the foliage ──
             if (state.ShotsSeen >= 0 && shots > state.ShotsSeen && canNotice && !state.Spotted)
@@ -353,6 +383,7 @@ namespace tijlovichy.FoliageVision
                 state.SpottedTime = now;
                 state.SpotCount++;
                 Plugin.LogSource.LogInfo($"{botName} spotted you in foliage at {distance:0.0} m (spot #{state.SpotCount})");
+                ShareWithSquad(__instance, enemyPlayer, now, botName);
             }
 
             // ── Aim scatter amount for AimScatterPatch: only while spotted and you are hidden in foliage ──
@@ -370,9 +401,12 @@ namespace tijlovichy.FoliageVision
                     ? $"+{state.Rate:0.00}/s [dist {state.DistanceF:0.00}, thick {state.ThicknessF:0.00}, " +
                       $"stance {state.StanceF:0.00}, move {state.MovementF:0.00} ({state.EnemySpeed:0.0} m/s), light {state.LightF:0.00}, repeat {state.RepeatF:0.00}]"
                     : state.Spotted ? "spotted"
+                    : rustling ? "can't see you, only hears you"
                     : tooThick ? "not filling (foliage too thick)" : "not filling";
                 if (hiddenByFoliage)
-                    factors += $", foliage {state.FoliageThickness:0.0} m";
+                    factors += $", foliage {state.FoliageThickness:0.0} m [{state.ThicknessBreakdown}]";
+                if (rustling)
+                    factors += $", rustling in {state.RustleBush} +{state.RustleRateNow:0.00}/s";
                 if (state.SpotCount > 0)
                     factors += $", spots {state.SpotCount}";
                 float memoryLeft = state.MemoryUntil - now;
@@ -386,6 +420,42 @@ namespace tijlovichy.FoliageVision
                     $"sainCanBeSeen={__instance.EnemyParts.CanBeSeen}, isVisible={__instance.IsVisible}, lastSolidBlocker={state.LastBlocker} | " +
                     $"EFT: los={state.EftLineOfSight}, speed x{state.EftSpeedRatio:0.00}, penetration={state.EftPenetration:0.00}, green={state.EftIsGreen}");
             }
+        }
+
+        // ── Squad: a bot that spots you calls it out. Squadmates within SquadShareRange start remembering
+        // you, exactly as if they had lost you themselves: meter held at ResumeSuspicion for MemoryTime.
+        // They don't count it as one of their own spots, and they don't pass it on further.
+        // (PLC analogy: one station's alarm sets a "pre-alarm" bit in the neighbouring stations' data blocks.)
+        private static void ShareWithSquad(EnemyVisionClass vision, Player enemyPlayer, float now, string botName)
+        {
+            if (!Settings.SquadShare.Value)
+                return;
+            BotComponent bot = vision.Bot;
+            Dictionary<string, BotComponent> members = bot?.Squad?.Members;
+            if (members == null || members.Count < 2)
+                return;
+
+            float range = Settings.SquadShareRange.Value;
+            float memoryUntil = now + SuspicionMeter.MemoryTime;
+            int told = 0;
+            foreach (BotComponent member in members.Values)
+            {
+                if (member == null || member == bot || member.BotOwner == null || member.BotOwner.IsDead)
+                    continue;
+                if ((member.Position - bot.Position).sqrMagnitude > range * range)
+                    continue;
+                Enemy enemy = member.EnemyController?.GetEnemy(enemyPlayer.ProfileId, false);
+                if (enemy == null)
+                    continue;                                 // this squadmate doesn't know about you at all yet
+                BotEnemyState other = FoliageVisionCore.GetState(enemy.Vision);
+                if (other.Spotted)
+                    continue;
+                other.MemoryUntil = Mathf.Max(other.MemoryUntil, memoryUntil);
+                other.Suspicion = Mathf.Max(other.Suspicion, SuspicionMeter.ResumeSuspicion);
+                told++;
+            }
+            if (told > 0)
+                Plugin.LogSource.LogInfo($"{botName} told {told} squadmate(s) about you: they remember you for {SuspicionMeter.MemoryTime:0} s");
         }
 
         // Our own speedometer: distance moved / time, smoothed so single-frame jitter doesn't matter.
@@ -464,6 +534,73 @@ namespace tijlovichy.FoliageVision
                 state.NextScatterTime = now + FoliageVisionCore.ScatterInterval;
             }
             EndTargetPoint(__instance) += state.ScatterDirection * state.ScatterRadius;
+        }
+    }
+
+    // ── Cover priority: don't pick a shrub as cover when something solid is close ──
+    //
+    // SAIN's cover finder collects colliders in a 35 m box around the bot, sorts them by distance and
+    // turns the first ones that work into cover points (at most 5 per pass). Nothing in it checks whether
+    // a collider stops bullets, so the nearest bush often wins. After SAIN's sort we sort again, with every
+    // foliage collider counted as FoliageCoverPenalty m farther away. Solid objects get checked first;
+    // a bush is only used when not enough solid cover is close.
+    //
+    // HandleLists (not the tiny sort method itself) is patched, because the JIT may inline very small
+    // methods, and a patch on an inlined method silently does nothing.
+    //
+    // PLC analogy: a priority sort on a request queue, with a fixed offset added to the low-priority requests.
+    [HarmonyPatch(typeof(SainBotCoverData), nameof(SainBotCoverData.HandleLists))]
+    public static class CoverPriorityPatch
+    {
+        // Reused buffers: this runs ~10x per second per bot in combat, so no new arrays each time.
+        private static SainBotColliderData[] _items = new SainBotColliderData[128];
+        private static float[] _keys = new float[128];
+        private static float _nextLogTime;
+
+        [HarmonyPostfix]
+        public static void Postfix(SainBotCoverData __instance)
+        {
+            if (!Settings.Enabled.Value || !Settings.CoverPriority.Value)
+                return;
+            List<SainBotColliderData> list = __instance.ValidCollidersList;
+            int n = list.Count;
+            if (n < 2)
+                return;
+            if (_items.Length < n)
+            {
+                _items = new SainBotColliderData[n * 2];
+                _keys = new float[n * 2];
+            }
+
+            float penalty = Settings.FoliageCoverPenalty.Value;
+            int foliage = 0;
+            for (int i = 0; i < n; i++)
+            {
+                SainBotColliderData data = list[i];
+                float key = data.SqrMagnitude;            // SAIN's own sort key: squared distance
+                if (data.Collider != null && FoliageDetection.IsFoliage(data.Collider))
+                {
+                    float d = Mathf.Sqrt(key) + penalty;
+                    key = d * d;
+                    foliage++;
+                }
+                _items[i] = data;
+                _keys[i] = key;
+            }
+
+            if (foliage > 0)
+            {
+                System.Array.Sort(_keys, _items, 0, n);   // sorts _items by _keys
+                for (int i = 0; i < n; i++)
+                    list[i] = _items[i];
+            }
+            System.Array.Clear(_items, 0, n);             // don't keep colliders alive through the static array
+
+            if (foliage > 0 && FoliageVisionCore.DiagnosticLog && Time.time >= _nextLogTime)
+            {
+                _nextLogTime = Time.time + 5f;
+                Plugin.LogSource.LogInfo($"[Cover] {foliage} of {n} cover colliders are foliage: ranked {penalty:0} m farther away");
+            }
         }
     }
 

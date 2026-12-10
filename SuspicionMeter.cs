@@ -15,6 +15,9 @@ namespace tijlovichy.FoliageVision
     // so you can tune or log them separately. (PLC analogy: an integrator with a variable gain.)
     // repeat = RepeatSpotMultiplier once the bot has spotted you RepeatSpotCount times, else 1.
     //
+    // On top of that (in LatchPatch): moving through foliage near a bot adds RustleRate per second even
+    // when it looks away, but only up to RustleCap; and a squadmate's spot starts this bot's memory.
+    //
     // Example: 10 m, thin bush, standing still, day -> 1/3 × 0.5 (still) = 0.17/s -> ~6 s to spot.
     //          Same but prone in a 2 m thick bush   -> × 0.4 × 0.25        -> ~60 s.
     // ─────────────────────────────────────────────────────────────────────────

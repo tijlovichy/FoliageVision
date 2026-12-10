@@ -22,6 +22,9 @@ namespace tijlovichy.FoliageVision
         private const string Factors = "3. Meter factors";
         private const string Memory = "4. Spotted and memory";
         private const string Thick = "5. Thick foliage";
+        private const string Squad = "6. Squad";
+        private const string Rustle = "7. Rustling";
+        private const string Cover = "8. Cover";
 
         // 1. General
         public static ConfigEntry<bool> Enabled;
@@ -64,6 +67,20 @@ namespace tijlovichy.FoliageVision
         public static ConfigEntry<float> ScatterStart;
         public static ConfigEntry<float> MaxScatter;
         public static ConfigEntry<float> ScatterInterval;
+
+        // 6. Squad
+        public static ConfigEntry<bool> SquadShare;
+        public static ConfigEntry<float> SquadShareRange;
+
+        // 7. Rustling
+        public static ConfigEntry<float> RustleRate;
+        public static ConfigEntry<float> RustleSpeed;
+        public static ConfigEntry<float> RustleRange;
+        public static ConfigEntry<float> RustleCap;
+
+        // 8. Cover
+        public static ConfigEntry<bool> CoverPriority;
+        public static ConfigEntry<float> FoliageCoverPenalty;
 
         private static int _order = 1000;   // Configuration Manager shows higher Order first
 
@@ -136,6 +153,28 @@ namespace tijlovichy.FoliageVision
                 "Aim error radius around you at max see-through thickness (linear from scatter start).");
             ScatterInterval = Float(config, Thick, "Scatter interval (s)", 0.4f, 0.1f, 2f,
                 "How often the bot picks a new random aim error.", advanced: true);
+
+            // 6. Squad
+            SquadShare = Bool(config, Squad, "Squad shares spots", true,
+                "When a bot spots you, its squadmates nearby start remembering you too (meter held at 'Remembered suspicion' for 'Memory time').");
+            SquadShareRange = Float(config, Squad, "Squad share range (m)", 30f, 5f, 150f,
+                "Only squadmates within this distance of the bot that spotted you are told.");
+
+            // 7. Rustling
+            RustleRate = Float(config, Rustle, "Rustle rate (/s)", 0.15f, 0f, 1f,
+                "Meter added per second while you move through foliage near a bot, even when it looks away. 0 = off.");
+            RustleSpeed = Float(config, Rustle, "Rustle speed (m/s)", 1f, 0.1f, 5f,
+                "Moving slower than this through foliage makes no noise.");
+            RustleRange = Float(config, Rustle, "Rustle range (m)", 25f, 1f, 50f,
+                "Bots farther away don't hear it. Full rate up to 'Close distance', fading to 0 at this range.");
+            RustleCap = Float(config, Rustle, "Rustle max suspicion", 0.75f, 0f, 0.95f,
+                "Noise alone fills the meter only this far: the bot still has to see you to spot you.");
+
+            // 8. Cover
+            CoverPriority = Bool(config, Cover, "Prefer solid cover", true,
+                "Bots looking for cover check solid objects before bushes, so a shrub is only used when nothing solid is close.");
+            FoliageCoverPenalty = Float(config, Cover, "Foliage cover penalty (m)", 15f, 0f, 50f,
+                "A bush counts as this many metres farther away than it is when the bot ranks cover.");
         }
 
         private static ConfigEntry<float> Float(ConfigFile config, string section, string key, float value,

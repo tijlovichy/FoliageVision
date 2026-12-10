@@ -1,5 +1,7 @@
+using EFT;
 using EFT.Ballistics;
 using System.Collections.Generic;
+using System.Text;
 using UnityEngine;
 
 namespace tijlovichy.FoliageVision
@@ -34,6 +36,17 @@ namespace tijlovichy.FoliageVision
         private static readonly RaycastHit[] BackwardHits = new RaycastHit[16];
         private static readonly Collider[] EntryColliders = new Collider[17];
         private static readonly float[] EntryDistances = new float[17];
+
+        // Thickness breakdown for the [Diag] line, e.g. "Bush_03 0.8 + TerrainGrass_1_3 2.4 (to you)".
+        // Only built while the diagnostic log is on: it makes a string per measured ray.
+        private static readonly StringBuilder Breakdown = new StringBuilder(128);
+        public static string LastBreakdown = "";
+
+        // "Is the player standing inside a bush?" - worked out at most once per frame per player.
+        private static readonly Collider[] Overlaps = new Collider[16];
+        private static Player _insidePlayer;
+        private static int _insideFrame = -1;
+        private static string _insideName;
 
         public static bool IsFoliage(Collider collider)
         {
@@ -224,23 +237,66 @@ namespace tijlovichy.FoliageVision
             }
 
             // Backward: from you to the first hit
+            bool diag = FoliageVisionCore.DiagnosticLog;
+            if (diag)
+                Breakdown.Length = 0;
             int back = Physics.RaycastNonAlloc(target, -dir, BackwardHits, distance - 0.01f, mask);
             for (int e = 0; e < entries; e++)
             {
                 float exit = distance;               // default: the bush only ends at you
+                bool toYou = true;
                 for (int i = 0; i < back; i++)
                 {
                     if (BackwardHits[i].collider == EntryColliders[e])
                     {
                         exit = distance - BackwardHits[i].distance;
+                        toYou = false;
                         break;
                     }
                 }
-                thickness += Mathf.Max(0f, exit - EntryDistances[e]);
+                float segment = Mathf.Max(0f, exit - EntryDistances[e]);
+                thickness += segment;
+                if (diag)
+                {
+                    if (Breakdown.Length > 0)
+                        Breakdown.Append(" + ");
+                    Breakdown.Append(EntryColliders[e].name).Append(' ').Append(segment.ToString("0.0"));
+                    if (toYou)
+                        Breakdown.Append(" (to you)");
+                }
                 EntryColliders[e] = null;            // don't keep objects alive through the static array
             }
             thickness = Mathf.Min(thickness, 10f);
+            if (diag)
+                LastBreakdown = Breakdown.ToString();
             return true;
+        }
+
+        // Is the player standing inside foliage right now? A small sphere around the hips, checked against
+        // the same layers SAIN's eye rays use (bush AI colliders, and solid/terrain without grass).
+        // Used for the rustling noise. Cached per frame, because every nearby bot asks about the same player.
+        // name: the bush the player is in, for the log.
+        public static bool InsideFoliage(Player player, out string name)
+        {
+            int frame = Time.frameCount;
+            if (frame != _insideFrame || player != _insidePlayer)
+            {
+                _insideFrame = frame;
+                _insidePlayer = player;
+                _insideName = null;
+                int mask = LayersMaskController.AI | LayersMaskController.HighPolyWithTerrainNoGrassMask;
+                int count = Physics.OverlapSphereNonAlloc(player.Position + Vector3.up * 0.6f, 0.5f, Overlaps, mask,
+                    QueryTriggerInteraction.Collide);
+                for (int i = 0; i < count; i++)
+                {
+                    Collider c = Overlaps[i];
+                    if (_insideName == null && c != null && IsFoliage(c))
+                        _insideName = c.name;
+                    Overlaps[i] = null;              // don't keep objects alive through the static array
+                }
+            }
+            name = _insideName;
+            return name != null;
         }
 
         private static void ClearEntries(int count)

@@ -23,17 +23,25 @@ Solid objects behind the foliage (walls, rocks, tree trunks) still block vision,
 Between 2 and 8 m of foliage, a bot that has spotted you aims worse the thicker it gets: its aim point
 wanders up to 1 m around you, because it can't see exactly where you are.
 
+Squads talk: when a bot spots you, its squadmates within 30 m start remembering you too (meter at half
+for 5 minutes). Pushing through foliage is noisy: moving faster than 1 m/s inside a bush within 25 m of
+a bot raises its meter even when it looks away, but noise alone only gets it to 0.75. It still has
+to see you to spot you. Bots looking for cover also check solid objects first: a bush counts as 15 m
+farther away than it is, so a bot only hides in a shrub when nothing solid is close.
+
 How fast the meter fills depends on:
 - **distance** (beyond 50 m: never)
 - **foliage thickness** (measured along the bot's line of sight)
 - **your stance** (prone / crouched / standing) and **movement** (still to sprinting)
 - **light** (time of day, the bot's night vision, your flashlight)
 - **shooting**: each shot a bot sees you fire from the foliage gives a big jump
+- **rustling**: moving through foliage near a bot (heard, not seen; tops out at 0.75)
 
 Every value above can be changed in-game in the F12 menu (BepInEx Configuration Manager), under
 FoliageVision: distances, fill and drain times, every factor, memory time, the repeat-spot multiplier,
-the see-through cutoff and the aim scatter. There is also an on/off switch and a diagnostic log switch
-(off by default; turn it on when tuning). Changes apply immediately, no restart needed.
+the see-through cutoff, the aim scatter, squad sharing, rustling and the cover penalty. There is also an on/off switch and a diagnostic log switch
+(off by default; turn it on when tuning: it also shows which bushes make up the measured thickness).
+Changes apply immediately, no restart needed.
 
 Foliage is recognised by EFT's own bullet-material label (`GrassHigh` / `GrassLow`), with object names as fallback.
 A bush only counts if the bot's whole line of sight to you is free of terrain and solid objects.
@@ -45,6 +53,7 @@ How it hooks into SAIN and EFT (see the comments in the code for details):
 - `EftLineOfSightPatch` (on EFT's `EnemyPartVision.CheckLineOfSight`): removes EFT's own foliage penalty once you're spotted.
 - `ShotPatch` (postfix on EFT's `Player.OnMakingShot`): counts your shots.
 - `AimScatterPatch` (postfix on EFT's `BotAimingData.UpdateEndTargetPoint`): adds aim error through thick foliage.
+- `CoverPriorityPatch` (postfix on SAIN's `SainBotCoverData.HandleLists`): ranks foliage lower when bots pick cover.
 
 ---
 
