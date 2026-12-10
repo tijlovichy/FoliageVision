@@ -17,6 +17,7 @@ has spotted you and can see and shoot through the foliage. A bot that already se
 keeps tracking you when you step into a bush. Bots lose you once they haven't actually seen you for
 2 seconds (you went behind a wall, or they looked away) or you walk out of range. The bot then
 remembers you for 5 minutes: its meter stays at half, and only after that drains back to 0.
+A bot that has spotted you twice within that memory fills its meter 1.5x faster from then on.
 Solid objects behind the foliage (walls, rocks, tree trunks) still block vision, and so does more than
 8 m of foliage (about four bushes): nobody sees through that, even a bot that had already spotted you.
 Between 2 and 8 m of foliage, a bot that has spotted you aims worse the thicker it gets: its aim point
@@ -28,6 +29,11 @@ How fast the meter fills depends on:
 - **your stance** (prone / crouched / standing) and **movement** (still to sprinting)
 - **light** (time of day, the bot's night vision, your flashlight)
 - **shooting**: each shot a bot sees you fire from the foliage gives a big jump
+
+Every value above can be changed in-game in the F12 menu (BepInEx Configuration Manager), under
+FoliageVision: distances, fill and drain times, every factor, memory time, the repeat-spot multiplier,
+the see-through cutoff and the aim scatter. There is also an on/off switch and a diagnostic log switch
+(off by default; turn it on when tuning). Changes apply immediately, no restart needed.
 
 Foliage is recognised by EFT's own bullet-material label (`GrassHigh` / `GrassLow`), with object names as fallback.
 A bush only counts if the bot's whole line of sight to you is free of terrain and solid objects.

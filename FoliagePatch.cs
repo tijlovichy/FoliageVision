@@ -46,6 +46,7 @@ namespace tijlovichy.FoliageVision
         public float LastSeenTime = -999f;       // last time the bot actually saw you (EFT's IsVisible)
         public float SpottedTime = -999f;        // when the latch was last set
         public float MemoryUntil = -999f;        // until then the bot remembers you: the meter can't drain below half
+        public int SpotCount;                    // times the latch was set while the bot remembered you (0 once it forgets)
         public float FoliageThickness;           // metres of foliage, smoothed over recent rays
         public int ShotsSeen = -1;               // your shot counter at the last check (-1 = not synced yet)
 
@@ -57,7 +58,7 @@ namespace tijlovichy.FoliageVision
         public float LastDiagTime = -999f;
         public string LastFoliageName = "";
         public string LastBlocker = "";
-        public float Rate, DistanceF, ThicknessF, StanceF, MovementF, LightF;
+        public float Rate, DistanceF, ThicknessF, StanceF, MovementF, LightF, RepeatF;
 
         // What EFT's own vision said in its last CheckLineOfSight, BEFORE we override it
         public bool EftLineOfSight;
@@ -71,27 +72,32 @@ namespace tijlovichy.FoliageVision
         // Aim scatter through thick foliage (AimScatterPatch)
         public Vector3 ScatterDirection;          // random point in a unit sphere, re-rolled every ScatterInterval
         public float NextScatterTime = -999f;
-        public float ScatterRadius;               // metres, last value used (for the diagnostic line)
+        public float ScatterRadius;               // metres, set by LatchPatch each tick, used by AimScatterPatch
     }
 
     internal static class FoliageVisionCore
     {
-        // ── Tuning (hard-coded for now; later these become F12 config entries) ──
-        public const float MinDistance = 10f;      // closest distance band for the meter
-        public const float MaxDistance = 50f;      // farther than this: no foliage spotting at all
-        public const float ForgetDelay = 2f;       // seconds without seeing you before the latch resets
-        public const float AcquireGrace = 3f;      // after the meter fills, EFT gets this long to turn IsVisible on
-        public const float FoliageMemory = 0.5f;   // a foliage-only hit counts as "hidden" for this long
-        public const float MaxSeeThrough = 8f;     // metres of foliage (about 4 bushes); thicker = no one sees through
+        // ── Tuning: read live from the F12 settings (Settings.cs) ──
+        public static bool Enabled => Settings.Enabled.Value;
+        public static float MinDistance => Settings.MinDistance.Value;       // closest distance band for the meter
+        public static float MaxDistance => Settings.MaxDistance.Value;       // farther than this: no foliage spotting at all
+        public static float ForgetDelay => Settings.ForgetDelay.Value;       // seconds without seeing you before the latch resets
+        public static float AcquireGrace => Settings.AcquireGrace.Value;     // after the meter fills, EFT gets this long to turn IsVisible on
+        public static float FoliageMemory => Settings.FoliageMemory.Value;   // a foliage-only hit counts as "hidden" for this long
+        public static float MaxSeeThrough => Settings.MaxSeeThrough.Value;   // metres of foliage; thicker = no one sees through
 
         // Aim scatter: behind more than ScatterStart m of foliage a spotted bot's aim point wanders,
         // growing linearly to MaxScatter m at MaxSeeThrough (it can't see you exactly where you are).
-        public const float ScatterStart = 2f;      // metres of foliage before scatter begins
-        public const float MaxScatter = 1f;        // aim error radius at the player, in metres, at MaxSeeThrough
-        public const float ScatterInterval = 0.4f; // seconds between new random aim errors
+        public static float ScatterStart => Settings.ScatterStart.Value;
+        public static float MaxScatter => Settings.MaxScatter.Value;
+        public static float ScatterInterval => Settings.ScatterInterval.Value;
 
-        // Diagnostic logging: once per second per bot within MaxDistance. Set to false once it works.
-        public const bool DiagnosticLog = true;
+        // Diagnostic logging: once per second per bot within MaxDistance.
+        public static bool DiagnosticLog => Settings.DiagnosticLog.Value;
+
+        // Last time any bot had an active aim scatter. AimScatterPatch runs for every aiming bot every
+        // frame; this lets it stop at once when no bot is scattering at you (almost always).
+        public static float LastScatterTime = -999f;
 
         // bot/enemy pair -> state, and body part -> the same state (so the raycast patch can find it).
         public static readonly ConditionalWeakTable<EnemyVisionClass, BotEnemyState> States =
@@ -220,6 +226,21 @@ namespace tijlovichy.FoliageVision
             if (enemyPlayer == null || enemyPlayer.IsAI)
                 return;                                  // only human players matter
 
+            if (!FoliageVisionCore.Enabled)
+            {
+                // Switched off in F12: drop everything, so every other patch does nothing.
+                if (FoliageVisionCore.States.TryGetValue(__instance, out BotEnemyState off))
+                {
+                    off.InRange = false;
+                    off.Spotted = false;
+                    off.Suspicion = 0f;
+                    off.MemoryUntil = -999f;
+                    off.SpotCount = 0;
+                    off.ScatterRadius = 0f;
+                }
+                return;
+            }
+
             BotEnemyState state = FoliageVisionCore.GetState(__instance);
             float now = Time.time;
             float dt = state.LastTickTime < 0f ? 0f : Mathf.Min(now - state.LastTickTime, 0.5f);
@@ -230,6 +251,11 @@ namespace tijlovichy.FoliageVision
             float distance = Vector3.Distance(__instance.Player.Position, enemyPlayer.Position);
             string botName = __instance.Player?.Profile?.Nickname ?? "?";
             int shots = ShotPatch.CountFor(enemyPlayer);
+
+            // Memory ran out: the bot has forgotten you, including how often it spotted you.
+            if (!state.Spotted && state.SpotCount > 0 && now >= state.MemoryUntil)
+                state.SpotCount = 0;
+
             state.InRange = distance <= FoliageVisionCore.MaxDistance;
             if (!state.InRange)
             {
@@ -241,6 +267,7 @@ namespace tijlovichy.FoliageVision
                     Plugin.LogSource.LogInfo($"{botName}: out of range at {distance:0.0} m, latch reset, remembers you for {SuspicionMeter.MemoryTime:0} s");
                 }
                 state.Suspicion = SuspicionMeter.Floor(state, now);   // half while it remembers you, else empty
+                state.ScatterRadius = 0f;
                 return;
             }
 
@@ -249,7 +276,8 @@ namespace tijlovichy.FoliageVision
             bool inViewCone = __instance.Angles.CanBeSeen;
             state.SainCanSee = inViewCone && __instance.EnemyParts.CanBeSeen;
             bool hiddenByFoliage = now - state.LastFoliageTime <= FoliageVisionCore.FoliageMemory;
-            bool tooThick = state.FoliageThickness > FoliageVisionCore.MaxSeeThrough;
+            // Thickness is only measured while you are hidden, so outside foliage the value is stale: ignore it then.
+            bool tooThick = hiddenByFoliage && state.FoliageThickness > FoliageVisionCore.MaxSeeThrough;
             // Can the bot notice you at all right now? Hidden in foliage it can see through, and looking your way.
             bool canNotice = hiddenByFoliage && inViewCone && !tooThick;
 
@@ -263,7 +291,8 @@ namespace tijlovichy.FoliageVision
                     state.Spotted = true;
                     state.SpottedTime = now;
                     state.Suspicion = 1f;
-                    Plugin.LogSource.LogInfo($"{botName} sees you at {distance:0.0} m: tracking you into foliage");
+                    state.SpotCount++;
+                    Plugin.LogSource.LogInfo($"{botName} sees you at {distance:0.0} m: tracking you into foliage (spot #{state.SpotCount})");
                 }
             }
 
@@ -283,17 +312,19 @@ namespace tijlovichy.FoliageVision
                 Plugin.LogSource.LogInfo($"{botName}: {why} at {distance:0.0} m, latch reset, remembers you for {SuspicionMeter.MemoryTime:0} s");
             }
 
-            // ── Meter: fill while you are hidden in see-through foliage AND the bot looks your way, else drain ──
+            // ── Meter: fill while you are hidden in see-through foliage AND the bot looks your way, else drain.
+            // Once spotted the meter is full, so the factors aren't worked out at all. ──
             state.Rate = 0f;
-            if (canNotice)
+            if (canNotice && !state.Spotted)
             {
                 state.DistanceF = SuspicionMeter.Distance(distance);
                 state.ThicknessF = SuspicionMeter.Thickness(state.FoliageThickness);
                 state.StanceF = SuspicionMeter.Stance(enemyPlayer);
                 state.MovementF = SuspicionMeter.Movement(state.EnemySpeed);
                 state.LightF = SuspicionMeter.Light(enemy, __instance.BotOwner);
+                state.RepeatF = SuspicionMeter.Repeat(state);
                 state.Rate = state.DistanceF * state.ThicknessF * state.StanceF * state.MovementF * state.LightF
-                             / SuspicionMeter.BaseTimeToSpot;
+                             * state.RepeatF / SuspicionMeter.BaseTimeToSpot;
                 state.Suspicion += state.Rate * dt;
             }
             else if (!state.Spotted)
@@ -320,17 +351,30 @@ namespace tijlovichy.FoliageVision
             {
                 state.Spotted = true;
                 state.SpottedTime = now;
-                Plugin.LogSource.LogInfo($"{botName} spotted you in foliage at {distance:0.0} m");
+                state.SpotCount++;
+                Plugin.LogSource.LogInfo($"{botName} spotted you in foliage at {distance:0.0} m (spot #{state.SpotCount})");
             }
+
+            // ── Aim scatter amount for AimScatterPatch: only while spotted and you are hidden in foliage ──
+            state.ScatterRadius = state.Spotted && hiddenByFoliage
+                ? FoliageVisionCore.ScatterRadius(state.FoliageThickness)
+                : 0f;
+            if (state.ScatterRadius > 0f)
+                FoliageVisionCore.LastScatterTime = now;
 
             // ── Diagnostic ──
             if (FoliageVisionCore.DiagnosticLog && now - state.LastDiagTime >= 1f)
             {
                 state.LastDiagTime = now;
                 string factors = state.Rate > 0f
-                    ? $"+{state.Rate:0.00}/s [dist {state.DistanceF:0.00}, thick {state.ThicknessF:0.00} ({state.FoliageThickness:0.0} m), " +
-                      $"stance {state.StanceF:0.00}, move {state.MovementF:0.00} ({state.EnemySpeed:0.0} m/s), light {state.LightF:0.00}]"
-                    : tooThick ? $"not filling (foliage too thick: {state.FoliageThickness:0.0} m)" : "not filling";
+                    ? $"+{state.Rate:0.00}/s [dist {state.DistanceF:0.00}, thick {state.ThicknessF:0.00}, " +
+                      $"stance {state.StanceF:0.00}, move {state.MovementF:0.00} ({state.EnemySpeed:0.0} m/s), light {state.LightF:0.00}, repeat {state.RepeatF:0.00}]"
+                    : state.Spotted ? "spotted"
+                    : tooThick ? "not filling (foliage too thick)" : "not filling";
+                if (hiddenByFoliage)
+                    factors += $", foliage {state.FoliageThickness:0.0} m";
+                if (state.SpotCount > 0)
+                    factors += $", spots {state.SpotCount}";
                 float memoryLeft = state.MemoryUntil - now;
                 if (!state.Spotted && memoryLeft > 0f)
                     factors += $", remembers you {memoryLeft:0} s";
@@ -400,19 +444,18 @@ namespace tijlovichy.FoliageVision
         [HarmonyPostfix]
         public static void Postfix(object __instance)
         {
+            float now = Time.time;
+            if (now - FoliageVisionCore.LastScatterTime > 0.5f)
+                return;                                   // no bot is scattering at anyone: skip the lookups
+
             BotOwner owner = Owner(__instance);
             if (owner == null || !SAINEnableClass.GetSAIN(owner.ProfileId, out BotComponent bot))
                 return;
             Enemy enemy = bot.GoalEnemy;                  // who the bot is aiming at
             if (enemy == null || enemy.IsAI || !FoliageVisionCore.States.TryGetValue(enemy.Vision, out BotEnemyState state))
                 return;
-
-            float now = Time.time;
-            bool hidden = now - state.LastFoliageTime <= FoliageVisionCore.FoliageMemory;
-            state.ScatterRadius = state.Spotted && state.InRange && hidden
-                ? FoliageVisionCore.ScatterRadius(state.FoliageThickness)
-                : 0f;
-            if (state.ScatterRadius <= 0f)
+            // LatchPatch works out the radius each tick; if it stopped ticking this pair, the value is stale.
+            if (state.ScatterRadius <= 0f || now - state.LastTickTime > 0.5f)
                 return;
 
             if (now >= state.NextScatterTime)
