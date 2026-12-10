@@ -578,7 +578,7 @@ namespace tijlovichy.FoliageVision
             {
                 SainBotColliderData data = list[i];
                 float key = data.SqrMagnitude;            // SAIN's own sort key: squared distance
-                if (data.Collider != null && FoliageDetection.IsFoliage(data.Collider))
+                if (data.Collider != null && FoliageDetection.IsBushForCover(data.Collider))
                 {
                     float d = Mathf.Sqrt(key) + penalty;
                     key = d * d;
@@ -596,10 +596,21 @@ namespace tijlovichy.FoliageVision
             }
             System.Array.Clear(_items, 0, n);             // don't keep colliders alive through the static array
 
-            if (foliage > 0 && FoliageVisionCore.DiagnosticLog && Time.time >= _nextLogTime)
+            if (FoliageVisionCore.DiagnosticLog && Time.time >= _nextLogTime)
             {
+                // The first few colliders are the ones SAIN checks first: these become its cover points.
                 _nextLogTime = Time.time + 5f;
-                Plugin.LogSource.LogInfo($"[Cover] {foliage} of {n} cover colliders are foliage: ranked {penalty:0} m farther away");
+                var first = new System.Text.StringBuilder();
+                for (int i = 0; i < n && i < 5; i++)
+                {
+                    SainBotColliderData data = list[i];
+                    bool bush = data.Collider != null && FoliageDetection.IsBushForCover(data.Collider);
+                    first.Append(i == 0 ? "" : " | ")
+                         .Append(FoliageDetection.DescribeWithParents(data.Collider))
+                         .Append(' ').Append(Mathf.Sqrt(data.SqrMagnitude).ToString("0"))
+                         .Append(bush ? " m (bush)" : " m");
+                }
+                Plugin.LogSource.LogInfo($"[Cover] {foliage} of {n} cover colliders are bushes (ranked {penalty:0} m farther away). Checked first: {first}");
             }
         }
     }

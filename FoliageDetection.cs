@@ -147,6 +147,43 @@ namespace tijlovichy.FoliageVision
             return false;
         }
 
+        // ── Cover: "is this collider part of a bush?" ──
+        // Stricter than IsFoliage. A bush in EFT has two colliders: a soft AICollider (layer Foliage) and,
+        // under it, a LOD0Collider labelled WoodThick (its stems). IsFoliage calls the LOD0Collider solid,
+        // which is right for vision but wrong for cover: the bot then thinks a filbert bush is as good as
+        // a tree trunk. Here a collider also counts as bush when it or one of its 2 parents has a foliage
+        // name (filbert, bush, fern...). Only 2 levels, so a map folder such as "Foliage_group" above the
+        // trees is never reached. A tree trunk sits under "pine01" or similar, so it stays solid.
+        private static readonly Dictionary<int, bool> CoverCache = new Dictionary<int, bool>();
+
+        public static bool IsBushForCover(Collider collider)
+        {
+            int id = collider.GetInstanceID();
+            if (CoverCache.TryGetValue(id, out bool cached))
+                return cached;
+            if (CoverCache.Count > 20000)
+                CoverCache.Clear();
+
+            bool result = IsFoliage(collider);
+            Transform t = collider.transform;
+            for (int level = 0; level < 3 && t != null && !result; level++, t = t.parent)
+                result = NameIsFoliage(t.name);      // the collider itself and up to 2 parents
+            CoverCache[id] = result;
+            return result;
+        }
+
+        // For the [Cover] log: "LOD0Collider < AICollider < filbert_big01"
+        public static string DescribeWithParents(Collider collider)
+        {
+            if (collider == null)
+                return "";
+            string text = collider.name;
+            Transform t = collider.transform.parent;
+            for (int i = 0; i < 2 && t != null; i++, t = t.parent)
+                text += " < " + t.name;
+            return text;
+        }
+
         public static string Describe(Collider collider) =>
             collider == null ? "" : $"{collider.name} [layer {LayerMask.LayerToName(collider.gameObject.layer)}]";
 

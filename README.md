@@ -27,7 +27,9 @@ Squads talk: when a bot spots you, its squadmates within 30 m start remembering 
 for 5 minutes). Pushing through foliage is noisy: moving faster than 1 m/s inside a bush within 25 m of
 a bot raises its meter even when it looks away, but noise alone only gets it to 0.75. It still has
 to see you to spot you. Bots looking for cover also check solid objects first: a bush counts as 15 m
-farther away than it is, so a bot only hides in a shrub when nothing solid is close.
+farther away than it is, so a bot only hides in a shrub when nothing solid is close. For this, a
+bush's woody stem collider counts as part of the bush (by its name, e.g. `filbert`), while a tree trunk
+stays solid.
 
 How fast the meter fills depends on:
 - **distance** (beyond 50 m: never)
