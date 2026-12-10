@@ -13,6 +13,7 @@ namespace tijlovichy.FoliageVision
         private void Awake()
         {
             LogSource = Logger;
+            Settings.Bind(Config);                              // F12 settings, before any patch can read them
             new Harmony("tijlovichy.FoliageVision").PatchAll(); // activate all our hooks
             LogSource.LogInfo("FoliageVision loaded!");
         }
