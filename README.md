@@ -18,7 +18,9 @@ keeps tracking you when you step into a bush. Bots lose you once they haven't ac
 2 seconds (you went behind a wall, or they looked away) or you walk out of range. The bot then
 remembers you for 5 minutes: its meter stays at half, and only after that drains back to 0.
 Solid objects behind the foliage (walls, rocks, tree trunks) still block vision, and so does more than
-6 m of foliage (about three bushes): nobody sees through that, even a bot that had already spotted you.
+8 m of foliage (about four bushes): nobody sees through that, even a bot that had already spotted you.
+Between 2 and 8 m of foliage, a bot that has spotted you aims worse the thicker it gets: its aim point
+wanders up to 1 m around you, because it can't see exactly where you are.
 
 How fast the meter fills depends on:
 - **distance** (beyond 50 m: never)
@@ -36,6 +38,7 @@ How it hooks into SAIN and EFT (see the comments in the code for details):
 - `LatchPatch` (postfix on SAIN's `EnemyVisionClass.TickEnemy`): the suspicion meter and spotted/forget latch.
 - `EftLineOfSightPatch` (on EFT's `EnemyPartVision.CheckLineOfSight`): removes EFT's own foliage penalty once you're spotted.
 - `ShotPatch` (postfix on EFT's `Player.OnMakingShot`): counts your shots.
+- `AimScatterPatch` (postfix on EFT's `BotAimingData.UpdateEndTargetPoint`): adds aim error through thick foliage.
 
 ---
 

@@ -67,6 +67,11 @@ namespace tijlovichy.FoliageVision
 
         // SAIN's gate this frame (view cone AND a clear ray), written by LatchPatch for the EFT patch
         public bool SainCanSee;
+
+        // Aim scatter through thick foliage (AimScatterPatch)
+        public Vector3 ScatterDirection;          // random point in a unit sphere, re-rolled every ScatterInterval
+        public float NextScatterTime = -999f;
+        public float ScatterRadius;               // metres, last value used (for the diagnostic line)
     }
 
     internal static class FoliageVisionCore
@@ -77,7 +82,13 @@ namespace tijlovichy.FoliageVision
         public const float ForgetDelay = 2f;       // seconds without seeing you before the latch resets
         public const float AcquireGrace = 3f;      // after the meter fills, EFT gets this long to turn IsVisible on
         public const float FoliageMemory = 0.5f;   // a foliage-only hit counts as "hidden" for this long
-        public const float MaxSeeThrough = 6f;     // metres of foliage (about 3 bushes); thicker = no one sees through
+        public const float MaxSeeThrough = 8f;     // metres of foliage (about 4 bushes); thicker = no one sees through
+
+        // Aim scatter: behind more than ScatterStart m of foliage a spotted bot's aim point wanders,
+        // growing linearly to MaxScatter m at MaxSeeThrough (it can't see you exactly where you are).
+        public const float ScatterStart = 2f;      // metres of foliage before scatter begins
+        public const float MaxScatter = 1f;        // aim error radius at the player, in metres, at MaxSeeThrough
+        public const float ScatterInterval = 0.4f; // seconds between new random aim errors
 
         // Diagnostic logging: once per second per bot within MaxDistance. Set to false once it works.
         public const bool DiagnosticLog = true;
@@ -100,6 +111,10 @@ namespace tijlovichy.FoliageVision
             }
             return state;
         }
+
+        // Aim error radius (metres at the player) for this much foliage: 0 up to ScatterStart, MaxScatter at MaxSeeThrough.
+        public static float ScatterRadius(float thickness) =>
+            MaxScatter * Mathf.InverseLerp(ScatterStart, MaxSeeThrough, thickness);   // InverseLerp clamps 0..1
 
         // The same layers SAIN uses for each ray type (see SAIN VisionRaycastJob).
         public static int MaskFor(ERaycastCheck type)
@@ -319,6 +334,8 @@ namespace tijlovichy.FoliageVision
                 float memoryLeft = state.MemoryUntil - now;
                 if (!state.Spotted && memoryLeft > 0f)
                     factors += $", remembers you {memoryLeft:0} s";
+                if (state.Spotted && state.ScatterRadius > 0f)
+                    factors += $", aim scatter {state.ScatterRadius:0.00} m";
                 Plugin.LogSource.LogInfo(
                     $"[Diag] {botName} -> you at {distance:0.0} m: suspicion={state.Suspicion:0.00} {factors}, " +
                     $"inViewCone={inViewCone}, hiddenByFoliage={hiddenByFoliage} ({state.LastFoliageName}), spotted={state.Spotted}, " +
@@ -337,6 +354,73 @@ namespace tijlovichy.FoliageVision
             }
             state.LastEnemyPosition = position;
             state.HasLastPosition = true;
+        }
+    }
+
+    // ── Aim scatter: the more foliage between bot and player, the worse a spotted bot aims ──
+    //
+    // EFT's BotAimingData.UpdateEndTargetPoint turns the point the bot WANTS to hit (RealTargetPoint)
+    // into the point it actually aims at (EndTargetPoint = target + aim error). SAIN replaces that method
+    // with its own prefix; a Harmony postfix still runs after it, so we add our error on top of SAIN's.
+    //
+    // The error is a random point in a sphere around you, re-rolled every ScatterInterval s, so the aim
+    // jumps from spot to spot like a bot guessing where in the bush you are, instead of shaking every frame.
+    // Only while the bot has spotted you, you are hidden in foliage, and that foliage is thicker than ScatterStart.
+    //
+    // PLC analogy: a noise generator added to the setpoint, with its amplitude scaled by the thickness signal.
+    [HarmonyPatch]
+    public static class AimScatterPatch
+    {
+        private static System.Type _aimingType;
+        private static AccessTools.FieldRef<object, BotOwner> Owner;
+        private static AccessTools.FieldRef<object, Vector3> EndTargetPoint;
+
+        public static bool Prepare()
+        {
+            if (Owner != null)
+                return true;
+            try
+            {
+                _aimingType = AccessTools.TypeByName("BotAimingData");
+                Owner = AccessTools.FieldRefAccess<BotOwner>(_aimingType, "_owner");
+                EndTargetPoint = AccessTools.FieldRefAccess<Vector3>(_aimingType, "_endTargetPoint");
+                if (TargetMethod() == null)
+                    throw new System.MissingMethodException("BotAimingData.UpdateEndTargetPoint");
+                return true;
+            }
+            catch (System.Exception e)
+            {
+                Plugin.LogSource.LogError($"Aim scatter disabled, could not find EFT members: {e.Message}");
+                return false;
+            }
+        }
+
+        public static MethodBase TargetMethod() => AccessTools.Method(_aimingType, "UpdateEndTargetPoint");
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance)
+        {
+            BotOwner owner = Owner(__instance);
+            if (owner == null || !SAINEnableClass.GetSAIN(owner.ProfileId, out BotComponent bot))
+                return;
+            Enemy enemy = bot.GoalEnemy;                  // who the bot is aiming at
+            if (enemy == null || enemy.IsAI || !FoliageVisionCore.States.TryGetValue(enemy.Vision, out BotEnemyState state))
+                return;
+
+            float now = Time.time;
+            bool hidden = now - state.LastFoliageTime <= FoliageVisionCore.FoliageMemory;
+            state.ScatterRadius = state.Spotted && state.InRange && hidden
+                ? FoliageVisionCore.ScatterRadius(state.FoliageThickness)
+                : 0f;
+            if (state.ScatterRadius <= 0f)
+                return;
+
+            if (now >= state.NextScatterTime)
+            {
+                state.ScatterDirection = Random.insideUnitSphere;
+                state.NextScatterTime = now + FoliageVisionCore.ScatterInterval;
+            }
+            EndTargetPoint(__instance) += state.ScatterDirection * state.ScatterRadius;
         }
     }
 

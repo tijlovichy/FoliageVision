@@ -147,7 +147,7 @@ namespace tijlovichy.FoliageVision
         //   ray: its AI mask holds just bush and tree colliders, so it can never hit a hill or a wall.
         //   The LineOfSight and Shoot masks already contain solids, so for them it would be a wasted ray.
         // measureThickness: false skips the backward ray when nobody needs the thickness
-        //   (Shoot rays, and every ray once the bot has spotted you).
+        //   (Shoot rays, which reuse the thickness measured on the eye rays).
 
         // The mask SAIN's LineOfSight ray uses: terrain and solid objects, without grass.
         private static int SolidMask => LayersMaskController.HighPolyWithTerrainNoGrassMask;
